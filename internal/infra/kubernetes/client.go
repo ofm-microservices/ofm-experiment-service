@@ -225,6 +225,20 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 			}
 		}
 	}
+	if strings.EqualFold(in.Workload, "full-system") {
+		// Full-system uses separate arrival-rate scenarios for reads and writes.
+		// Their preallocated pools are derived from their rates in k6, so the
+		// shared maxVUs value must be large enough for the largest pool. Keep
+		// MAX_VUS as a floor/configuration default, but do not let it make a
+		// valid request-rate configuration fail during k6 option validation.
+		requestedVUs := in.ReadRPS
+		if in.WriteRPS > requestedVUs {
+			requestedVUs = in.WriteRPS
+		}
+		if requestedVUs > in.MaxVUs {
+			in.MaxVUs = requestedVUs
+		}
+	}
 	run := newRunID()
 	name := run
 	if in.VUs < 1 {

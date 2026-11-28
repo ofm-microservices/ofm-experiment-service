@@ -67,14 +67,20 @@ const defaultFreelancerToken = __ENV.K6_FREELANCER_TOKEN || secret('freelancer_t
 const defaultBuyerToken = __ENV.K6_BUYER_TOKEN || secret('buyer_token') || fixtureToken('7c1d1af1-6be4-4e77-8e57-0b1f2d12e9aa', 'buyer1');
 const defaultAdminToken = __ENV.K6_ADMIN_TOKEN || secret('admin_token') || fixtureToken('019e0000-0000-7000-8000-000000000001', 'order-complete-admin', ['admin']);
 const readTokens = {};
-const maxScenarioVUs = Math.max(1, Number(__ENV.OFM_FULL_K6_MAX_VUS || 500));
+const configuredMaxVUs = Number(__ENV.OFM_FULL_K6_MAX_VUS || 500);
+const readRPS = Number(__ENV.OFM_FULL_K6_READ_RPS || 0);
+const writeRPS = Number(__ENV.OFM_FULL_K6_WRITE_RPS || 0);
+// Both arrival-rate scenarios use their rate as the initial VU pool. Keep a
+// defensive lower bound here so an older runner or manually-created Job cannot
+// produce maxVUs < preAllocatedVUs and fail before executing any requests.
+const maxScenarioVUs = Math.max(1, configuredMaxVUs, readRPS, writeRPS);
 
 export const options = {
   tags: { test_run_id: runID, scenario_id: scenario },
   scenarios: {
-    write_workload: Number(__ENV.OFM_FULL_K6_WRITE_RPS || 0) > 0 ? {
+    write_workload: writeRPS > 0 ? {
       executor: 'constant-arrival-rate',
-      rate: Number(__ENV.OFM_FULL_K6_WRITE_RPS),
+      rate: writeRPS,
       timeUnit: '1s',
       duration: __ENV.OFM_FULL_K6_DURATION || '5m',
       // Stop business request generation at the load-window boundary.
@@ -92,9 +98,9 @@ export const options = {
       maxVUs: 1,
       exec: 'default',
     },
-    read_workload: Number(__ENV.OFM_FULL_K6_READ_RPS || 0) > 0 ? {
+    read_workload: readRPS > 0 ? {
       executor: 'constant-arrival-rate',
-      rate: Number(__ENV.OFM_FULL_K6_READ_RPS),
+      rate: readRPS,
       timeUnit: '1s',
       duration: __ENV.OFM_FULL_K6_DURATION || '5m',
       gracefulStop: __ENV.OFM_FULL_K6_GRACEFUL_STOP || '0s',
