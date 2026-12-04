@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { createFlowIdentities, createIdentitySuffix } from './flow_identity.js';
+
+describe('full-system flow identities', () => {
+  it('creates unique identity suffixes without depending on per-iteration k6 globals', () => {
+    assert.equal(createIdentitySuffix(1234, 0.25), '1234-250000000');
+    assert.equal(createIdentitySuffix(1234, 0.75), '1234-750000000');
+  });
+
+  it('provisions one seller and one buyer for the run instead of registering users per iteration', () => {
+    const registered = [];
+    const createUser = role => {
+      registered.push(role);
+      return { token: `${role}-token`, username: `${role}-user`, userID: `${role}-id` };
+    };
+
+    const identities = createFlowIdentities(createUser);
+
+    assert.deepEqual(registered, ['seller', 'buyer']);
+    assert.equal(identities.seller.token, 'seller-token');
+    assert.equal(identities.buyer.token, 'buyer-token');
+  });
+
+  it('does not start buyer registration when seller registration fails', () => {
+    const registered = [];
+    assert.throws(() => createFlowIdentities(role => {
+      registered.push(role);
+      return { token: '' };
+    }), /seller registration failed/);
+    assert.deepEqual(registered, ['seller']);
+  });
+});

@@ -7,6 +7,16 @@ import crypto from 'k6/crypto';
 import encoding from 'k6/encoding';
 import { sleep } from 'k6';
 import { FormData } from './formdata.js';
+import { shouldRetryDispute } from './dispute_retry.js';
+import { isRetryableResponse, attachmentCompletionRetryPolicy, attachmentReservationRetryPolicy, chatMessageRetryPolicy, orderAcceptanceRetryPolicy, orderConfirmationRetryPolicy, orderCreationRetryPolicy, reviewCreationRetryPolicy } from './retry_policy.js';
+import { gigPublishProjectionComplete, paymentIntentAction } from './payment_flow.js';
+import { isFaultTarget as matchesFaultTarget } from './fault_target.js';
+import { createFlowIdentities, createIdentitySuffix } from './flow_identity.js';
+import { scenarioStartTime } from './execution_context.js';
+import { resolveDirectUploadURL } from './upload_url.js';
+import { isExpectedDirectUploadStatus } from './upload_status.js';
+import { isGigDraftReady, shouldRetryGigDraftRead } from './gig_draft.js';
+import { createChatMessageBeforeDelivery } from './chat_message_flow.js';
 
 function check(value, checks) {
   // Arrival-rate scenarios stop starting work at the load-window boundary.
@@ -28,11 +38,13 @@ function abortFlow(reason, details = {}) {
 
 const base = (__ENV.K6_BASE_URL || 'http://api.ofm.local/api/v2').replace(/\/$/, '');
 const payment = (__ENV.K6_PAYMENT_URL || 'http://payment.ofm.local/v1').replace(/\/$/, '');
+const monolith = (__ENV.K6_MONOLITH_URL || 'http://monolith:8000/api/v2').replace(/\/$/, '');
 const realtime = (__ENV.K6_WS_URL || 'ws://realtime-service:8082/ws').replace(/\/$/, '');
 const runID = __ENV.K6_TEST_RUN_ID || `run-${Date.now()}`;
 const scenario = __ENV.K6_SCENARIO || `full-system-${runID}`;
 const faultProfile = (__ENV.FAULT_PROFILE || 'none').toLowerCase();
-const faultTarget = __ENV.FAULT_TARGET || 'api-gateway';
+const faultTarget = __ENV.FAULT_TARGET || '*';
+const faultCrashTarget = __ENV.FAULT_CRASH_TARGET || faultTarget;
 const faultRate = String(Number(__ENV.FAULT_RATE || 0));
 const faultToken = __ENV.FAULT_TEST_TOKEN || 'ofm-test-fault-token';
 // Recovery notifications remain event-driven. A faulted gig service can be
@@ -50,7 +62,7 @@ const fullSystemFlowTimeoutMs = durationMilliseconds(__ENV.OFM_FULL_K6_FLOW_TIME
 // CUD lane enabled in that case so the experiment actually exercises fallback
 // and recovery instead of silently skipping the operation.
 function isFaultTarget(service) {
-  return faultTarget === service || faultTarget === `${service}-service`;
+  return matchesFaultTarget(faultCrashTarget, service);
 }
 function secret(name) {
   try { return open(`/run/secrets/ofm/${name}`).trim(); } catch (_) { return ''; }
@@ -66,7 +78,6 @@ const defaultToken = __ENV.K6_TOKEN || secret('token') || fixtureToken('aeac656a
 const defaultFreelancerToken = __ENV.K6_FREELANCER_TOKEN || secret('freelancer_token') || defaultToken;
 const defaultBuyerToken = __ENV.K6_BUYER_TOKEN || secret('buyer_token') || fixtureToken('7c1d1af1-6be4-4e77-8e57-0b1f2d12e9aa', 'buyer1');
 const defaultAdminToken = __ENV.K6_ADMIN_TOKEN || secret('admin_token') || fixtureToken('019e0000-0000-7000-8000-000000000001', 'order-complete-admin', ['admin']);
-const readTokens = {};
 const configuredMaxVUs = Number(__ENV.OFM_FULL_K6_MAX_VUS || 500);
 const readRPS = Number(__ENV.OFM_FULL_K6_READ_RPS || 0);
 const writeRPS = Number(__ENV.OFM_FULL_K6_WRITE_RPS || 0);
@@ -77,6 +88,9 @@ const maxScenarioVUs = Math.max(1, configuredMaxVUs, readRPS, writeRPS);
 
 export const options = {
   tags: { test_run_id: runID, scenario_id: scenario },
+  // k6 only calculates a small default set of trend percentiles. Persist the
+  // median and tail latency explicitly so handleSummary can report p50/p99.
+  summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(50)', 'p(95)', 'p(99)'],
   scenarios: {
     write_workload: writeRPS > 0 ? {
       executor: 'constant-arrival-rate',
@@ -142,23 +156,16 @@ function durationMilliseconds(value, fallback = 300000) {
   return amount * units[match[2]];
 }
 
-// The load window controls only when new iterations may start. Existing
-// flows must be allowed to drain after that window; otherwise a flow started
-// at 179s receives a one-second timeout merely because the load phase ended.
-// The drain deadline is the only bound for an unfinished registration.
+// Business workload iterations stop at the load boundary. The separate drain
+// window is reserved for collecting asynchronous realtime/projection evidence;
+// it must not extend the period in which k6 sends business requests.
 const loadDurationMs = durationMilliseconds(
   __ENV.OFM_FULL_K6_DURATION || __ENV.OFM_FULL_K6_MAX_DURATION,
   300000,
 );
 const drainDurationMs = durationMilliseconds(__ENV.OFM_FULL_K6_DRAIN_TIMEOUT || '120s', 120000);
 function scenarioStartMilliseconds() {
-  const start = exec.scenario.startTime;
-  const milliseconds = typeof start === 'number'
-    ? start
-    : start && typeof start.getTime === 'function'
-      ? start.getTime()
-      : Date.parse(String(start));
-  return Number.isFinite(milliseconds) ? milliseconds : Date.now();
+  return scenarioStartTime(() => exec.scenario.startTime, Date.now());
 }
 
 function remainingExperimentMilliseconds() {
@@ -205,12 +212,20 @@ export function handleSummary(data) {
       realtime_mismatched_events: metric('realtime_mismatched_events').values?.count || 0,
       full_system_aborted_flows: metric('full_system_aborted_flows').values?.count || 0,
       full_system_completed_flows: metric('full_system_completed_flows').values?.count || 0,
-      p50_duration_ms: duration.values?.['p(50)'] || 0,
+      p50_duration_ms: duration.values?.['p(50)'] || duration.values?.med || 0,
       p95_duration_ms: duration.values?.['p(95)'] || 0,
       p99_duration_ms: duration.values?.['p(99)'] || 0,
       test_run_duration_ms: data.state?.testRunDurationMs || 0,
     }) + '\n',
   };
+}
+
+// Create one registered buyer/seller pair before load starts. Write iterations
+// still create fresh business entities, but avoid multiplying registration
+// sagas by the configured business-flow arrival rate.
+export function setup() {
+  if (__ENV.K6_CREATE_USERS !== 'true') return {};
+  return createFlowIdentities(createUser);
 }
 
 function headers(token, idempotencyKey = '') {
@@ -262,12 +277,11 @@ function multipartCall(method, url, token, body, expected = [200, 201, 202, 204]
 function directUpload(url, content, contentType = 'text/plain', expected = [200, 201, 204]) {
   const res = http.put(url, content, { headers: { 'Content-Type': contentType }, tags: { endpoint: url, scenario_id: scenario } });
   endpointsCalled.add(1);
-  const ok = res.status >= 200 && res.status < 500;
+  const ok = isExpectedDirectUploadStatus(res.status, expected);
   if (res.status === 0) interruptedHTTPRequests.add(1);
   else if (!ok) unexpectedHTTPFailures.add(1);
-  else if (res.status >= 400) expectedHTTPFailures.add(1);
-  if (!ok) console.log(`E2E failure PUT ${url}: HTTP ${res.status} body=${res.body}`);
-  check(res, { [`PUT ${url} returned a non-5xx status`]: () => ok });
+  if (!ok) console.log(`E2E failure PUT ${url}: expected ${expected.join('/')} got HTTP ${res.status} body=${res.body}`);
+  check(res, { [`PUT ${url} returned an expected success status`]: () => ok });
   return res;
 }
 
@@ -295,13 +309,30 @@ function requiredCall(method, url, token, body, expected = [200, 201, 202, 204])
   return res;
 }
 
-function rawCall(method, url, token, body, retryableStatuses = [], retryableErrors = []) {
-  const res = http.request(method, url, body == null ? null : JSON.stringify(body), { headers: headers(token), tags: { endpoint: url, scenario_id: scenario } });
+function rawCall(method, url, token, body, retryableStatuses = [], retryableErrors = [], idempotencyKey = '') {
+  const res = http.request(method, url, body == null ? null : JSON.stringify(body), { headers: headers(token, idempotencyKey), tags: { endpoint: url, scenario_id: scenario } });
   endpointsCalled.add(1);
   if (res.status === 0) interruptedHTTPRequests.add(1);
   else if (retryableStatuses.includes(res.status) || retryableErrors.some(error => String(res.body || '').includes(error))) expectedHTTPFailures.add(1);
   else if (res.status >= 500) unexpectedHTTPFailures.add(1);
   return res;
+}
+
+function retryRequiredCall(method, url, token, body, name, retryStatuses, maxAttempts = 8, idempotencyKey = '', retryableErrors = []) {
+  let response = null;
+  let delay = 0.25;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    response = rawCall(method, url, token, body, retryStatuses, retryableErrors, idempotencyKey);
+    if (response.status >= 200 && response.status < 300) break;
+    if (!isRetryableResponse(response.status, response.body, retryStatuses, retryableErrors) || attempt === maxAttempts) break;
+    console.log(JSON.stringify({ event: 'full-system.retry', operation: name, attempt, http_status: response.status, delay_seconds: delay }));
+    sleep(delay);
+    delay = Math.min(delay * 2, 3);
+  }
+  const ok = response && response.status >= 200 && response.status < 300;
+  check(response, { [name]: () => ok });
+  if (!ok) console.log(`Required E2E operation failed ${method} ${url}: HTTP ${response ? response.status : 0} body=${response ? response.body : ''}`);
+  return response;
 }
 
 function fallbackAccepted(response) {
@@ -536,9 +567,16 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
       console.log(`Persistent buyer websocket error for scenario=${scenario}`);
     });
 
-    order = call('POST', `${base}/orders/start`, buyer, { gig_id: orderGigID, package_id: packageID }, [201]);
+    const orderCreationPolicy = orderCreationRetryPolicy();
+    order = retryRequiredCall(
+      'POST', `${base}/orders/start`, buyer,
+      { gig_id: orderGigID, package_id: packageID },
+      'order created', orderCreationPolicy.statuses, orderCreationPolicy.maxAttempts,
+      `${scenario}-order-${__VU}-${__ITER}`,
+      orderCreationPolicy.errors,
+    );
     if (!order || order.status < 200 || order.status >= 300) {
-      abortFlow('order was not created');
+      abortFlow('order was not created', { http_status: order ? order.status : 0, response_body: order ? String(order.body || '').slice(0, 300) : '' });
       socket.close();
       return;
     }
@@ -560,24 +598,50 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
     const orderBody = responseJSON(order);
     const questions = orderBody.questions || (orderBody.snapshot && orderBody.snapshot.questions) || [];
     const answers = questions.map(q => ({ question_id: q.id || q.question_id, value: `k6 answer ${q.id || q.question_id}` }));
-    const requirements = call('POST', `${base}/orders/${orderID}/requirements`, buyer, { order_id: orderID, answers });
+    const requirements = retryRequiredCall('POST', `${base}/orders/${orderID}/requirements`, buyer, { order_id: orderID, answers }, 'order requirements accepted', [0, 404, 409, 425, 429, 500, 502, 503, 504], 4);
     if (!requirements || requirements.status < 200 || requirements.status >= 300) {
+      abortFlow('order requirements were not accepted', { order_id: orderID, http_status: requirements ? requirements.status : 0 });
       socket.close();
       return;
     }
-    const messageCommand = call('POST', `${base}/orders/${orderID}/message`, buyer, { order_id: orderID, message: 'k6 full-system message' });
+    const messageCommand = retryRequiredCall('POST', `${base}/orders/${orderID}/message`, buyer, { order_id: orderID, message: 'k6 full-system message' }, 'order message accepted', [0, 404, 409, 425, 429, 500, 502, 503, 504], 4);
     if (!messageCommand || messageCommand.status < 200 || messageCommand.status >= 300) {
+      abortFlow('order message was not accepted', { order_id: orderID, http_status: messageCommand ? messageCommand.status : 0 });
       socket.close();
       return;
     }
-    const confirm = rawCall('POST', `${base}/orders/${orderID}/confirm`, buyer, { order_id: orderID });
+    const confirmPolicy = orderConfirmationRetryPolicy();
+    const confirm = retryRequiredCall(
+      'POST', `${base}/orders/${orderID}/confirm`, buyer, { order_id: orderID },
+      'order confirmation accepted after requirements projection', confirmPolicy.statuses,
+      confirmPolicy.maxAttempts, `${scenario}-confirm-${orderID}`, confirmPolicy.errors,
+    );
     const confirmOK = confirm && confirm.status === 200 && id(responseJSON(confirm), 'payment_id', 'intent_id');
     if (!confirmOK) console.log(`E2E confirm did not produce payment intent: HTTP ${confirm ? confirm.status : 0} body=${confirm ? confirm.body : ''}`);
     check(confirm, { 'POST confirm returned payment intent': () => Boolean(confirmOK) });
     const paymentID = id(responseJSON(confirm), 'payment_id', 'intent_id') || __ENV.K6_PAYMENT_ID || '';
-    if (paymentID) {
+    const paymentAction = paymentIntentAction(paymentID, fallbackAccepted(confirm), isUUIDv7OrUUID(paymentID));
+    if (paymentAction === 'send_webhook') {
       const providerIntentID = `pi_fake_${paymentID.replaceAll('-', '')}`;
-      call('POST', `${payment}/fake-stripe/webhooks/payment`, buyer, { event_id: `${scenario}-${paymentID}`, provider: 'fake-stripe', event_type: 'payment_intent.captured', payment_intent_id: paymentID, provider_intent_id: providerIntentID, order_id: orderID, status: 'captured' }, [200, 202, 204]);
+      retryRequiredCall('POST', `${payment}/fake-stripe/webhooks/payment`, buyer, { event_id: `${scenario}-${paymentID}`, provider: 'fake-stripe', event_type: 'payment_intent.captured', payment_intent_id: paymentID, provider_intent_id: providerIntentID, order_id: orderID, status: 'captured' }, 'fake Stripe payment webhook accepted', [0, 404, 409, 425, 429, 500, 502, 503, 504], 12, `${scenario}-payment-webhook-${paymentID}`, ['no rows in result set']);
+    } else if (paymentAction === 'send_legacy_webhook') {
+      const settled = retryRequiredCall(
+        'POST', `${monolith}/internal/fake-stripe/payment-webhook`, '',
+        { event_id: `${scenario}-${paymentID}`, order_id: orderID, payment_intent_id: paymentID },
+        'fake Stripe legacy payment webhook settled monolith order',
+        [0, 404, 409, 425, 429, 500, 502, 503, 504], 12,
+        `${scenario}-legacy-payment-webhook-${paymentID}`,
+      );
+      if (!settled || settled.status < 200 || settled.status >= 300) {
+        abortFlow('legacy fake Stripe webhook did not settle the order', { order_id: orderID, payment_id: paymentID, http_status: settled ? settled.status : 0 });
+        socket.close();
+        return;
+      }
+      console.log(JSON.stringify({ event: 'full-system.payment_settlement', order_id: orderID, payment_id: paymentID, owner: 'monolith-fallback', status: 'paid' }));
+    } else {
+      abortFlow('order confirmation returned no service-owned payment intent', { order_id: orderID, payment_id: paymentID, fallback_accepted: fallbackAccepted(confirm) });
+      socket.close();
+      return;
     }
 
     let chat = null;
@@ -594,16 +658,40 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
       check(chat, { 'chat created before chat operations': response => response && response.status === 200 });
       check(chatCreatedReceived, { 'chat.created websocket event received before chat operations': () => chatCreatedReceived });
       if (exerciseChat && !chatOperationsDone) {
-        const reservation = call('POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/attachments/upload-url`, buyer, { filename: 'k6.txt', content_type: 'text/plain', size_bytes: 12 }, [201, 200]);
+        const reservationPolicy = attachmentReservationRetryPolicy();
+        const reservation = retryRequiredCall('POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/attachments/upload-url`, buyer, { filename: 'k6.txt', content_type: 'text/plain', size_bytes: 12 }, 'chat attachment upload reservation accepted', reservationPolicy.statuses, reservationPolicy.maxAttempts, `${scenario}-chat-upload-${orderID}`, reservationPolicy.errors);
+        if (!reservation || reservation.status < 200 || reservation.status >= 300) {
+          abortFlow('chat attachment upload reservation was not accepted', { order_id: orderID, http_status: reservation ? reservation.status : 0, response_body: reservation ? String(reservation.body || '').slice(0, 300) : '' });
+          socket.close();
+          return;
+        }
         const attachment = responseJSON(reservation);
         fileID = id(attachment, 'file_id') || __ENV.K6_FILE_ID || '';
         const uploadURL = id(attachment, 'upload_url');
-        if (uploadURL) directUpload(uploadURL, 'k6 attachment', 'text/plain', [200, 201, 204]);
+        if (uploadURL) directUpload(resolveDirectUploadURL(uploadURL, base), 'k6 attachment', 'text/plain', [200, 201, 204]);
         if (fileID) {
-          call('POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/attachments/complete`, buyer, { file_id: fileID }, [200]);
+          const attachmentPolicy = attachmentCompletionRetryPolicy();
+          retryRequiredCall('POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/attachments/complete`, buyer, { file_id: fileID }, 'chat attachment completion accepted', attachmentPolicy.statuses, attachmentPolicy.maxAttempts, `${scenario}-chat-attachment-${orderID}-${fileID}`, attachmentPolicy.errors);
           // The same uploaded object is explicitly attached to the order so
           // order_attachments is exercised separately from chat_messages.
-          call('POST', `${base}/orders/${orderID}/attachments/complete`, buyer, { attachment_id: fileID, file_key: fileID }, [200]);
+          retryRequiredCall('POST', `${base}/orders/${orderID}/attachments/complete`, buyer, { attachment_id: fileID, file_key: fileID }, 'order attachment completion accepted', attachmentPolicy.statuses, attachmentPolicy.maxAttempts, `${scenario}-order-attachment-${orderID}-${fileID}`, attachmentPolicy.errors);
+        }
+        const messagePolicy = chatMessageRetryPolicy();
+        const messageFlow = createChatMessageBeforeDelivery(
+          () => retryRequiredCall(
+            'POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages`, buyer,
+            { order_id: orderID, text: 'k6 chat', attachment_ids: fileID ? [fileID] : [] },
+            'chat message accepted before order delivery', messagePolicy.statuses,
+            messagePolicy.maxAttempts, `${scenario}-chat-message-${orderID}`, messagePolicy.errors,
+          ),
+          response => id(responseJSON(response), 'message_id', 'id'),
+          messageID => call('PATCH', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages/${messageID}`, buyer, { text: 'k6 edited' }),
+          messageID => call('DELETE', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages/${messageID}`, buyer),
+        );
+        if (!messageFlow.ok) {
+          abortFlow('chat message lifecycle failed before delivery', { order_id: orderID, stage: messageFlow.stage, http_status: messageFlow.response ? messageFlow.response.status : 0 });
+          socket.close();
+          return;
         }
         chatOperationsDone = true;
       }
@@ -611,9 +699,12 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
       // delivery request can briefly arrive while the order is still in the
       // confirmation transition; retry that business response without
       // advancing to the buyer outcome.
-      const deliver = call('POST', `${base}/orders/${orderID}/deliver`, freelancer, { order_id: orderID, delivery_message: 'k6 delivery', attachment_ids: fileID ? [fileID] : [] });
+      // A 412 is transient here: fake Stripe has accepted the webhook, but
+      // the payment event consumer may not have advanced the order saga yet.
+      const deliveryRetryStatuses = [0, 404, 409, 412, 425, 429, 500, 502, 503, 504];
+      const deliver = rawCall('POST', `${base}/orders/${orderID}/deliver`, freelancer, { order_id: orderID, delivery_message: 'k6 delivery', attachment_ids: fileID ? [fileID] : [] }, deliveryRetryStatuses);
       if (!deliver || deliver.status < 200 || deliver.status >= 300) {
-        if (Date.now() < deliveryDeadline) {
+        if (deliveryRetryStatuses.includes(deliver ? deliver.status : 0) && Date.now() < deliveryDeadline) {
           chatFlowStarted = false;
           socket.setTimeout(continueChatFlow, 1000);
         } else {
@@ -622,14 +713,9 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
         }
         return;
       }
+      check(deliver, { 'order delivery accepted': response => response && response.status >= 200 && response.status < 300 });
 
       const continueAfterOutcome = () => {
-        if (exerciseChat) {
-          const chatMessage = call('POST', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages`, buyer, { order_id: orderID, text: 'k6 chat', attachment_ids: fileID ? [fileID] : [] }, [201, 200]);
-          const messageID = id(responseJSON(chatMessage), 'message_id', 'id') || '00000000-0000-0000-0000-000000000003';
-          call('PATCH', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages/${messageID}`, buyer, { text: 'k6 edited' });
-          call('DELETE', `${base}/users/${buyerUsername}/orders/${orderID}/chat/messages/${messageID}`, buyer);
-        }
         call('GET', `${base}/search?query=k6&sort=0&order=0`, buyer, null, [200]);
         call('GET', `${base}/users/${freelancerUsername}`, buyer);
         call('GET', `${base}/users/${freelancerUsername}/gigs`, freelancer, null, [200]);
@@ -651,7 +737,12 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
       };
 
       const acceptAndWaitForCompletion = () => {
-        const accepted = requiredCall('POST', `${base}/orders/${orderID}/accept`, buyer, { order_id: orderID });
+        const acceptancePolicy = orderAcceptanceRetryPolicy();
+        const accepted = retryRequiredCall(
+          'POST', `${base}/orders/${orderID}/accept`, buyer, { order_id: orderID },
+          'order acceptance accepted after delivery state transition', acceptancePolicy.statuses,
+          acceptancePolicy.maxAttempts, `${scenario}-accept-${orderID}`, acceptancePolicy.errors,
+        );
         if (!accepted || accepted.status < 200 || accepted.status >= 300) {
           abortFlow('order acceptance was not accepted', { order_id: orderID, http_status: accepted ? accepted.status : 0 });
           socket.close();
@@ -660,12 +751,21 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
         const completionDeadline = Date.now() + fullSystemFlowTimeoutMs;
         const waitForCompletion = () => {
           if (orderCompletedReceived) {
-            const review = call('POST', `${base}/orders/${orderID}/reviews`, buyer, { order_id: orderID, rating: 5, content: 'k6' });
-            check(review, { 'accepted order review was created': response => response && response.status >= 200 && response.status < 300 });
+            const reviewPolicy = reviewCreationRetryPolicy();
+            const review = retryRequiredCall(
+              'POST', `${base}/orders/${orderID}/reviews`, buyer,
+              { order_id: orderID, rating: 5, content: 'k6' },
+              'accepted order review was created', reviewPolicy.statuses,
+              reviewPolicy.maxAttempts, `${scenario}-review-${orderID}`, reviewPolicy.errors,
+            );
+            if (!review || review.status < 200 || review.status >= 300) {
+              console.log(JSON.stringify({ event: 'full-system.review_failed', order_id: orderID, http_status: review ? review.status : 0, response_body: review ? String(review.body || '').slice(0, 300) : '' }));
+            }
             continueAfterOutcome();
             return;
           }
           if (Date.now() >= completionDeadline) {
+            console.log(JSON.stringify({ event: 'full-system.order_completion_timeout', order_id: orderID, timeout_ms: fullSystemFlowTimeoutMs }));
             check(false, { 'order.completed websocket event received before review': () => false });
             continueAfterOutcome();
             return;
@@ -682,13 +782,13 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
         return;
       } else if (outcome < 0.67) {
         console.log(JSON.stringify({ event: 'full-system.order_outcome', order_id: orderID, outcome: 'revision_then_accept' }));
-        const revision = requiredCall('POST', `${base}/orders/${orderID}/request-revision`, buyer, { order_id: orderID, reason: 'k6 revision request' }, [200]);
+        const revision = retryRequiredCall('POST', `${base}/orders/${orderID}/request-revision`, buyer, { order_id: orderID, reason: 'k6 revision request' }, 'revision request accepted', [0, 404, 409, 412, 425, 429, 500, 502, 503, 504], 4);
         if (revision.status < 200 || revision.status >= 300) {
           abortFlow('revision request was not accepted', { order_id: orderID, http_status: revision.status });
           continueAfterOutcome();
           return;
         }
-        const revisedDelivery = requiredCall('POST', `${base}/orders/${orderID}/deliver`, freelancer, { order_id: orderID, delivery_message: 'k6 revised delivery', attachment_ids: fileID ? [fileID] : [] });
+        const revisedDelivery = retryRequiredCall('POST', `${base}/orders/${orderID}/deliver`, freelancer, { order_id: orderID, delivery_message: 'k6 revised delivery', attachment_ids: fileID ? [fileID] : [] }, 'revised delivery accepted', [0, 403, 404, 409, 412, 425, 429, 500, 502, 503, 504], 8, `${scenario}-revised-delivery-${orderID}`);
         if (revisedDelivery.status < 200 || revisedDelivery.status >= 300) {
           abortFlow('revised delivery was not accepted', { order_id: orderID, http_status: revisedDelivery.status });
           continueAfterOutcome();
@@ -698,25 +798,38 @@ function runBuyerFlowWithPersistentSocket(orderGigID, packageID, buyer, freelanc
         return;
       } else {
         console.log(JSON.stringify({ event: 'full-system.order_outcome', order_id: orderID, outcome: 'disputed_admin_settlement' }));
-        const dispute = requiredCall('POST', `${base}/orders/${orderID}/dispute`, buyer, { order_id: orderID, reason: 'k6 test' }, [200]);
-        if (dispute.status < 200 || dispute.status >= 300) {
+        const disputeDeadline = Date.now() + fullSystemFlowTimeoutMs;
+        const disputeRetryStatuses = [0, 404, 409, 412, 425, 429, 500, 502, 503, 504];
+        const tryOpenDispute = () => {
+          const dispute = rawCall('POST', `${base}/orders/${orderID}/dispute`, buyer, { order_id: orderID, reason: 'k6 test' }, disputeRetryStatuses);
+          if (dispute.status >= 200 && dispute.status < 300) {
+            check(dispute, { 'order dispute opened': response => response && response.status >= 200 && response.status < 300 });
+            // Disputes are resolved by an admin, not by the buyer who opened them.
+            // A 50/50 settlement exercises both fake Stripe paths: a transfer to
+            // the freelancer and a refund to the buyer.
+            const resolution = retryRequiredCall('POST', `${base}/orders/${orderID}/dispute/resolve`, defaultAdminToken, {
+              freelancer_percentage: 50,
+              customer_percentage: 50,
+              reason: 'k6 admin resolution',
+            }, 'dispute resolved by admin', [0, 403, 404, 409, 412, 425, 429, 500, 502, 503, 504], 5, `${scenario}-resolve-${orderID}`);
+            if (resolution.status < 200 || resolution.status >= 300) {
+              abortFlow('dispute could not be resolved by admin', { order_id: orderID, http_status: resolution.status });
+              continueAfterOutcome();
+              return;
+            }
+            continueAfterOutcome();
+            return;
+          }
+          if (shouldRetryDispute(dispute.status, Date.now(), disputeDeadline)) {
+            console.log(JSON.stringify({ event: 'full-system.retry', operation: 'open order dispute', order_id: orderID, http_status: dispute.status }));
+            socket.setTimeout(tryOpenDispute, 1000);
+            return;
+          }
           abortFlow('dispute could not be opened', { order_id: orderID, http_status: dispute.status });
           continueAfterOutcome();
-          return;
-        }
-        // Disputes are resolved by an admin, not by the buyer who opened them.
-        // A 50/50 settlement exercises both fake Stripe paths: a transfer to
-        // the freelancer and a refund to the buyer.
-        const resolution = requiredCall('POST', `${base}/orders/${orderID}/dispute/resolve`, defaultAdminToken, {
-          freelancer_percentage: 50,
-          customer_percentage: 50,
-          reason: 'k6 admin resolution',
-        }, [200]);
-        if (resolution.status < 200 || resolution.status >= 300) {
-          abortFlow('dispute could not be resolved by admin', { order_id: orderID, http_status: resolution.status });
-          continueAfterOutcome();
-          return;
-        }
+        };
+        tryOpenDispute();
+        return;
       }
       continueAfterOutcome();
     };
@@ -866,12 +979,11 @@ function completeRegistrationViaRealtime(sessionID, clientID) {
   check(preparationSocket, { 'registration completion WS handshake succeeded': r => r && r.status === 101 });
   check(completionReady, { 'registration completion WS registered before verify': () => completionReady });
 
-  const verify = rawCall('POST', `${base}/auth/sign-up/verify-email`, '', {
+  const verify = retryRequiredCall('POST', `${base}/auth/sign-up/verify-email`, '', {
     session_id: sessionID,
     client_id: clientID,
     code: __ENV.K6_VERIFICATION_CODE || '123456',
-  });
-  check(verify, { 'registration verification command accepted': r => r && r.status >= 200 && r.status < 300 });
+  }, 'registration verification command accepted', [0, 500, 502, 503, 504], 8, `${scenario}-registration-verify-${sessionID}`);
   if (!verify || verify.status < 200 || verify.status >= 300) failed = true;
 
   // Listen for the terminal event emitted by verify-email. Keep this
@@ -931,13 +1043,12 @@ function completeRegistrationViaRealtime(sessionID, clientID) {
   // verify-email emits registration.completed. Only after that event is
   // observed may /complete issue the final auth tokens.
   if (completed && !failed) {
-    const complete = rawCall('POST', `${base}/auth/sign-up/complete`, '', { session_id: sessionID, client_id: clientID });
+    const complete = retryRequiredCall('POST', `${base}/auth/sign-up/complete`, '', { session_id: sessionID, client_id: clientID }, 'registration completion command accepted', [0, 500, 502, 503, 504], 8, `${scenario}-registration-complete-${sessionID}`);
     completeBody = responseJSON(complete);
     if (!complete || complete.status < 200 || complete.status >= 300) {
       failed = true;
       completeBody = {};
     }
-    check(complete, { 'registration completion command accepted': r => r && r.status >= 200 && r.status < 300 });
   }
 
   check({ completed, failed }, { 'registration completed through WS': state => state.completed && !state.failed });
@@ -978,14 +1089,10 @@ function readDraftUntilProjected(url, token, gigID) {
 
 // Read traffic is an independent arrival-rate lane. It must not wait for the
 // long write workflow, otherwise the requested read RPS is never generated.
-export function readWorkload() {
-  if (!readTokens[__VU]) {
-    const user = createUser('read');
-    readTokens[__VU] = user.token;
-  }
-  const token = readTokens[__VU];
+export function readWorkload(data) {
+  const token = data?.seller?.token || defaultToken;
   if (!token) {
-    check(false, { 'read workload user registration succeeded': () => false });
+    check(false, { 'read workload has an authenticated user': () => false });
     return;
   }
   const response = rawCall('GET', `${base}/auth/me`, token, null);
@@ -993,7 +1100,7 @@ export function readWorkload() {
 }
 
 function createUser(prefix) {
-  const suffix = `${Date.now()}-${__VU}-${__ITER}`;
+  const suffix = createIdentitySuffix();
   const username = `${prefix}${suffix}`.replace(/[^a-zA-Z0-9]/g, '').slice(0, 28);
   const email = `${username}@example.test`;
   const password = __ENV.K6_TEST_PASSWORD || 'Password123!';
@@ -1012,19 +1119,23 @@ function createUser(prefix) {
 }
 
 function waitForUserProjection(username, token) {
-  const res = rawCall('GET', `${base}/users/${username}`, token, null);
-  // Registration completion and the public detailed-user read model are
-  // separate boundaries. A single GET may legitimately observe the write
-  // model before the read path has converged; do not turn that race into a
-  // fake E2E failure or add polling here. The final projection audit is the
-  // authoritative consistency check. Transport/5xx failures remain hard
-  // failures.
-  const healthy = res.status > 0 && res.status < 500;
-  check(res, { [`user projection request returned non-5xx for ${username}`]: () => healthy });
-  return healthy;
+  let res = null;
+  let delay = 0.25;
+  const retryStatuses = [0, 404, 425, 429, 500, 502, 503, 504];
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    res = rawCall('GET', `${base}/users/${username}`, token, null, retryStatuses);
+    if (res.status >= 200 && res.status < 300) break;
+    if (!retryStatuses.includes(res.status) || attempt === 8) break;
+    console.log(JSON.stringify({ event: 'full-system.retry', operation: 'user projection available', username, attempt, http_status: res.status, delay_seconds: delay }));
+    sleep(delay);
+    delay = Math.min(delay * 2, 3);
+  }
+  const ready = Boolean(res && res.status >= 200 && res.status < 300);
+  check(res, { [`user projection available for ${username}`]: () => ready });
+  return ready;
 }
 
-export default function () {
+export default function (data) {
   const token = defaultToken;
   let freelancer = defaultFreelancerToken;
   let buyer = defaultBuyerToken;
@@ -1033,15 +1144,12 @@ export default function () {
   let freelancerUserID = __ENV.K6_FREELANCER_USER_ID || '';
   let buyerUserID = __ENV.K6_BUYER_USER_ID || '';
   if (__ENV.K6_CREATE_USERS === 'true') {
-    const seller = createUser('seller');
-    const customer = createUser('buyer');
-    if (!seller.token || !customer.token) {
-      check(false, { 'both test users registered': () => false });
+    const seller = data?.seller;
+    const customer = data?.buyer;
+    if (!seller?.token || !customer?.token) {
+      abortFlow('setup did not provide registered seller and buyer identities');
       return;
     }
-    // The load window controls creation of new iterations only. This
-    // registration started before the deadline, so its already-running flow
-    // must continue through the remaining business stages during the drain.
     freelancer = seller.token; freelancerUsername = seller.username;
     buyer = customer.token; buyerUsername = customer.username;
     freelancerUserID = seller.userID;
@@ -1061,7 +1169,7 @@ export default function () {
   // Exercise the remaining auth surface in the same run. With fixture tokens,
   // refresh/sign-out are contract probes; with K6_CREATE_USERS the signup
   // lifecycle above is the successful path.
-  const signIn = requiredCall('POST', `${base}/auth/sign-in`, '', { identifier: freelancerUsername, password: __ENV.K6_TEST_PASSWORD || 'Password123!' }, [200]);
+  const signIn = retryRequiredCall('POST', `${base}/auth/sign-in`, '', { identifier: freelancerUsername, password: __ENV.K6_TEST_PASSWORD || 'Password123!' }, 'sign-in succeeded after registration', [0, 401, 404, 425, 429, 500, 502, 503, 504]);
   const signInBody = responseJSON(signIn);
   const authenticatedToken = signInBody.access_token || '';
   check(authenticatedToken, { 'sign-in returned access token': token => Boolean(token) });
@@ -1104,6 +1212,22 @@ export default function () {
   // "unknown identifier" requests and overload the monolith further.
   if (!gigID || gig.status < 200 || gig.status >= 300) { abortFlow('gig draft was not created', { gig_id: gigID, http_status: gig.status }); return; }
   if (!gigCreateWait.received) { abortFlow('gig.created event was not received', { gig_id: gigID, http_status: gig.status }); return; }
+
+  const draftContextDeadline = Date.now() + asyncCommandTimeout;
+  let draftContext = null;
+  let draftContextDelay = 0.25;
+  for (let attempt = 1; attempt <= 120 && Date.now() < draftContextDeadline; attempt++) {
+    draftContext = rawCall('GET', `${base}/gigs/${gigID}/draft`, freelancer, null, [400, 404, 503], ['unknown identifier']);
+    if (isGigDraftReady(draftContext.status)) break;
+    if (!shouldRetryGigDraftRead(draftContext.status, draftContext.body)) break;
+    gigLog('draft_context_wait', { gig_id: gigID, attempt, http_status: draftContext.status, delay_seconds: draftContextDelay });
+    sleep(Math.min(draftContextDelay, Math.max(0.01, (draftContextDeadline - Date.now()) / 1000)));
+    draftContextDelay = Math.min(draftContextDelay * 2, 5);
+  }
+  if (!draftContext || !isGigDraftReady(draftContext.status)) {
+    abortFlow('gig draft context was not ready for follow-up writes', { gig_id: gigID, http_status: draftContext ? draftContext.status : 0 });
+    return;
+  }
 
   const basicInfoWait = callAndWaitForRealtimeSequence('PATCH', `${base}/gigs/${gigID}/basic-info`, freelancer, { gig_id: gigID, title: 'k6 full system gig', short_info: 'k6', description: 'k6 full system', category_id: 1001, currency: 'usd' }, gigID, ['gig.updated', 'gig.projection_completed'], asyncCommandTimeout, call, false, true);
   const basicInfo = basicInfoWait.response;
@@ -1173,7 +1297,7 @@ export default function () {
     }
     publishWait = callAndWaitForRealtimeSequence(
       'POST', `${base}/gigs/${gigID}/publish`, freelancer,
-      { gig_id: gigID }, gigID, ['gig.published', 'gig.projection_completed'], asyncCommandTimeout, call, false, true
+      { gig_id: gigID }, gigID, ['gig.projection_completed'], asyncCommandTimeout, call, false, true
     );
     publish = publishWait.response;
     gigLog('publish', { gig_id: gigID, attempt: publishAttempt, http_status: publish.status, projection_received: publishWait.received, projection_events: Object.keys(publishWait.events || {}) });
@@ -1186,7 +1310,7 @@ export default function () {
   // Publish is an asynchronous command. The 202 response means the command
   // was accepted; order creation must wait for both events on the same socket
   // so the projection notification cannot arrive between two connections.
-  if (!publishWait.received) {
+  if (!publishWait.received || !gigPublishProjectionComplete(publishWait.events)) {
     abortFlow('gig projection was not completed', { gig_id: gigID, http_status: publish.status });
     return;
   }

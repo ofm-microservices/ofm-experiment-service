@@ -32,7 +32,7 @@ const orderID = __ENV.K6_FIXTURE_ORDER_ID || '';
 const reviewOrderID = __ENV.K6_FIXTURE_REVIEW_ORDER_ID || orderID;
 const faultMode = (__ENV.FAULT_PROFILE || 'none').toLowerCase() !== 'none';
 const faultProfile = (__ENV.FAULT_PROFILE || 'none').toLowerCase();
-const faultTarget = __ENV.FAULT_TARGET || 'api-gateway';
+const faultTarget = __ENV.FAULT_TARGET || '*';
 const faultToken = __ENV.FAULT_TEST_TOKEN || 'ofm-test-fault-token';
 const capacityRamp = __ENV.OFM_CAPACITY_RAMP === 'true';
 const rampSeconds = __ENV.OFM_CAPACITY_RAMP_SECONDS || '10s';

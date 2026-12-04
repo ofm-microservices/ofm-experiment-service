@@ -14,7 +14,7 @@ import (
 
 type entitySpec struct {
 	name, sourceDB, sourceTable, sourceIDColumn, monolithTable, outboxType string
-	mappingType, projectionMappingType, mappingColumn                      string
+	mappingType, projectionMappingType, projectionAliasType, mappingColumn string
 	sourceFilter, projectionFilter, outboxFilter                           string
 	projectionDistinct, projectionDirect, hasOutbox                        bool
 }
@@ -25,13 +25,13 @@ var sqlEntities = []entitySpec{
 	{name: "registration", sourceDB: "registration_saga", sourceTable: "registration_saga_sessions", sourceIDColumn: "session_id", monolithTable: "registration_saga_sessions", mappingType: "registration", mappingColumn: "session_id", outboxType: "registration", projectionDistinct: true, hasOutbox: true},
 	{name: "gig", sourceDB: "gig_service", sourceTable: "gigs", sourceIDColumn: "gig_id", monolithTable: "services", mappingType: "gig", mappingColumn: "gig_id", outboxType: "gigs", projectionDistinct: true, hasOutbox: true},
 	{name: "gig_package", sourceDB: "gig_service", sourceTable: "gig_packages", sourceIDColumn: "package_id", monolithTable: "packages", mappingType: "package", mappingColumn: "package_id", outboxType: "gig_packages", projectionDistinct: true, hasOutbox: true},
-	{name: "gig_question", sourceDB: "gig_service", sourceTable: "gig_questions", sourceIDColumn: "question_id", monolithTable: "service_questions", mappingType: "question", mappingColumn: "question_id", outboxType: "gig_questions", projectionDistinct: true, hasOutbox: true},
+	{name: "gig_question", sourceDB: "gig_service", sourceTable: "gig_questions", sourceIDColumn: "question_id", monolithTable: "service_questions", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", outboxType: "gig_questions", projectionDistinct: true, hasOutbox: true},
 	{name: "gig_media", sourceDB: "gig_service", sourceTable: "gig_media", sourceIDColumn: "media_id", monolithTable: "services_files", mappingType: "media", mappingColumn: "media_id", outboxType: "gig_media", projectionDistinct: true, hasOutbox: true},
 	{name: "file", sourceDB: "file_service", sourceTable: "files", sourceIDColumn: "file_id", monolithTable: "files", mappingType: "file", mappingColumn: "file_id", outboxType: "file", projectionDistinct: true, hasOutbox: true},
 	{name: "order", sourceDB: "order_service", sourceTable: "orders", sourceIDColumn: "order_id", monolithTable: "orders", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", projectionDistinct: true, hasOutbox: true},
 	{name: "order_gig_snapshot", sourceDB: "order_service", sourceTable: "order_gig_snapshot", sourceIDColumn: "order_id", monolithTable: "order_gig_snapshot", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'gig_title'", projectionDistinct: false, hasOutbox: true},
-	{name: "order_question_snapshot", sourceDB: "order_service", sourceTable: "order_question_snapshots", sourceIDColumn: "order_id", monolithTable: "order_question_snapshots", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'text'", projectionDistinct: false, hasOutbox: true},
-	{name: "order_requirement_answer", sourceDB: "order_service", sourceTable: "order_requirement_answers", sourceIDColumn: "order_id", monolithTable: "order_requirement_answers", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'answer_value'", projectionDistinct: false, hasOutbox: true},
+	{name: "order_question_snapshot", sourceDB: "order_service", sourceTable: "order_question_snapshots", sourceIDColumn: "question_id", monolithTable: "order_question_snapshots", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'text'", projectionDistinct: true, hasOutbox: true},
+	{name: "order_requirement_answer", sourceDB: "order_service", sourceTable: "order_requirement_answers", sourceIDColumn: "question_id", monolithTable: "order_requirement_answers", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'answer_value'", projectionDistinct: true, hasOutbox: true},
 	{name: "order_checkout_session", sourceDB: "order_service", sourceTable: "order_checkout_sessions", sourceIDColumn: "order_id", monolithTable: "order_checkout_sessions", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'checkout_url'", projectionDistinct: false, hasOutbox: true},
 	{name: "order_delivery", sourceDB: "order_service", sourceTable: "order_deliveries", sourceIDColumn: "order_id", monolithTable: "order_deliveries", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'delivery_message'", projectionDistinct: false, hasOutbox: true},
 	{name: "order_delivery_file", sourceDB: "order_service", sourceTable: "order_delivery_files", sourceIDColumn: "order_id", monolithTable: "order_delivery_files", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'file_id' AND NOT (payload ? 'attachment_id')", projectionDistinct: false, hasOutbox: true},
@@ -188,21 +188,26 @@ func (a *sqlAuditor) auditEntity(ctx context.Context, monolith *sql.DB, spec ent
 		if spec.projectionDistinct {
 			projectionCount = "count(distinct m.uuid_id)"
 		}
-		monolithQuery := "select " + projectionCount + " from migration_id_mapping m join " + spec.monolithTable + " t on t." + spec.mappingColumn + " = m.legacy_id where m.entity_type=$1 and m.uuid_id = any($2::uuid[])"
+		monolithQuery := projectionCountQuery(spec, projectionCount)
 		if spec.projectionFilter != "" {
 			monolithQuery += " and " + spec.projectionFilter
 		}
-		if err = monolith.QueryRowContext(ctx, monolithQuery, projectionType, ids).Scan(&result.MonolithCount); err != nil {
+		args := []any{projectionType, ids}
+		if spec.projectionAliasType != "" {
+			args = append(args, spec.projectionAliasType)
+		}
+		if err = monolith.QueryRowContext(ctx, monolithQuery, args...).Scan(&result.MonolithCount); err != nil {
 			return result, fmt.Errorf("count monolith projection: %w", err)
 		}
 	}
-	// Count mappings for the audited monolith rows, not every auxiliary
-	// identity created while processing the same workflow (for example,
-	// registration clients and order-saga steps).
+	// Count mappings for the same source identity used by the projection join.
 	if spec.mappingType != "" {
-		mappingQuery := "select count(distinct uuid_id) from migration_id_mapping where entity_type=$1 and uuid_id = any($2::uuid[])"
-		if err = monolith.QueryRowContext(ctx, mappingQuery, spec.mappingType, ids).Scan(&result.MappingCount); err != nil {
-			return result, fmt.Errorf("count identity mappings: %w", err)
+		if len(sourceIDs) != 0 {
+			mappingQuery := "select count(distinct uuid_id) from migration_id_mapping where entity_type=$1 and uuid_id = any($2::uuid[])"
+			mappingIDsArray := "{" + strings.Join(sourceIDs, ",") + "}"
+			if err = monolith.QueryRowContext(ctx, mappingQuery, spec.mappingType, mappingIDsArray).Scan(&result.MappingCount); err != nil {
+				return result, fmt.Errorf("count identity mappings: %w", err)
+			}
 		}
 	}
 	result.Mismatches = result.MicroserviceCount - result.MonolithCount
@@ -215,6 +220,14 @@ func (a *sqlAuditor) auditEntity(ctx context.Context, monolith *sql.DB, spec ent
 	return result, nil
 }
 
+func projectionCountQuery(spec entitySpec, projectionCount string) string {
+	entityPredicate := "m.entity_type=$1"
+	if spec.projectionAliasType != "" {
+		entityPredicate = "m.entity_type IN ($1,$3)"
+	}
+	return "select " + projectionCount + " from migration_id_mapping m join " + spec.monolithTable + " t on t." + spec.mappingColumn + " = m.legacy_id where " + entityPredicate + " and m.uuid_id = any($2::uuid[])"
+}
+
 func projectionMappingType(spec entitySpec) string {
 	if spec.projectionMappingType != "" {
 		return spec.projectionMappingType
@@ -223,7 +236,11 @@ func projectionMappingType(spec entitySpec) string {
 }
 
 func sourceIDs(ctx context.Context, db *sql.DB, spec entitySpec, started, finished string) ([]string, error) {
-	query := "select distinct " + spec.sourceIDColumn + " from " + spec.sourceTable + " where created_at >= $1 and created_at <= $2"
+	return sourceIDsForColumn(ctx, db, spec, spec.sourceIDColumn, started, finished)
+}
+
+func sourceIDsForColumn(ctx context.Context, db *sql.DB, spec entitySpec, idColumn, started, finished string) ([]string, error) {
+	query := "select distinct " + idColumn + " from " + spec.sourceTable + " where created_at >= $1 and created_at <= $2"
 	if spec.sourceFilter != "" {
 		query += " and " + spec.sourceFilter
 	}

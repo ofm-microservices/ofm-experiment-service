@@ -12,9 +12,9 @@ templ Home(data DashboardData) {
 <label>Read RPS<input name="read_rps" type="number" min="0" value="10"/></label><label>Write RPS<input name="write_rps" type="number" min="0" value="3"/></label>
 <label>Minutes<input name="minutes" type="number" min="1" value="5"/></label>
 <label class="section">Fault injection and recovery</label>
-<label>Fault profile<select name="fault_profile"><option value="none">None</option><option value="service-down">Service down (k3d controller)</option><option value="delay">Delay</option><option value="error">Error</option><option value="mixed" selected>Mixed</option></select></label><label>Fault target<input name="fault_target" value="gig-service"/></label><label>Error rate %<input name="fault_rate" type="number" min="0" max="100" step="0.1" value="5"/></label>
+<label>Fault profile<select name="fault_profile"><option value="none">None</option><option value="service-down">Service down (k3d controller)</option><option value="delay">Delay</option><option value="error">Error</option><option value="mixed" selected>Mixed</option></select></label><label>Outage target<input name="fault_target" value="gig-service"/></label><label>Error rate %<input name="fault_rate" type="number" min="0" max="100" step="0.1" value="5"/></label>
 <button type="submit">Start experiment</button></form>
-<script>document.addEventListener('change',function(e){if(e.target.name==='fault_profile'&&e.target.value==='service-down'){document.querySelector('[name="fault_target"]').value='search-service';}});</script>
+<script>document.addEventListener('change',function(e){if(e.target.name==='fault_profile'&&(e.target.value==='mixed'||e.target.value==='service-down')){document.querySelector('[name="fault_target"]').value='gig-service';}});</script>
 <form class="search" hx-get="/runs" hx-target="#dashboard-tables" hx-trigger="submit, keyup changed delay:300ms from:#run-search"><label>Search experiment runs by ID<input id="run-search" name="query" value={ data.Query } placeholder="01a0..." autocomplete="off"/></label><input type="hidden" name="page" value="1"/><button class="button" type="submit">Search</button></form>
 @DashboardTables(data)
 </main></body></html>
