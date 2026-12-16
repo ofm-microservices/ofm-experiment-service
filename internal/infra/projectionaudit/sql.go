@@ -15,6 +15,8 @@ import (
 type entitySpec struct {
 	name, sourceDB, sourceTable, sourceIDColumn, monolithTable, outboxType string
 	mappingType, projectionMappingType, projectionAliasType, mappingColumn string
+	projectionParentIDColumn, projectionChildIDColumn                      string
+	projectionParentMappingType, projectionChildMappingType                string
 	sourceFilter, projectionFilter, outboxFilter                           string
 	projectionDistinct, projectionDirect, hasOutbox                        bool
 }
@@ -30,7 +32,7 @@ var sqlEntities = []entitySpec{
 	{name: "file", sourceDB: "file_service", sourceTable: "files", sourceIDColumn: "file_id", monolithTable: "files", mappingType: "file", mappingColumn: "file_id", outboxType: "file", projectionDistinct: true, hasOutbox: true},
 	{name: "order", sourceDB: "order_service", sourceTable: "orders", sourceIDColumn: "order_id", monolithTable: "orders", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", projectionDistinct: true, hasOutbox: true},
 	{name: "order_gig_snapshot", sourceDB: "order_service", sourceTable: "order_gig_snapshot", sourceIDColumn: "order_id", monolithTable: "order_gig_snapshot", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'gig_title'", projectionDistinct: false, hasOutbox: true},
-	{name: "order_question_snapshot", sourceDB: "order_service", sourceTable: "order_question_snapshots", sourceIDColumn: "question_id", monolithTable: "order_question_snapshots", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'text'", projectionDistinct: true, hasOutbox: true},
+	{name: "order_question_snapshot", sourceDB: "order_service", sourceTable: "order_question_snapshots", sourceIDColumn: "question_id", monolithTable: "order_question_snapshots", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", projectionParentIDColumn: "order_id", projectionChildIDColumn: "question_id", projectionParentMappingType: "order", projectionChildMappingType: "question", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'text'", hasOutbox: true},
 	{name: "order_requirement_answer", sourceDB: "order_service", sourceTable: "order_requirement_answers", sourceIDColumn: "question_id", monolithTable: "order_requirement_answers", mappingType: "question", projectionAliasType: "gig", mappingColumn: "question_id", outboxType: "orders", outboxFilter: "payload ? 'question_id' AND payload ? 'answer_value'", projectionDistinct: true, hasOutbox: true},
 	{name: "order_checkout_session", sourceDB: "order_service", sourceTable: "order_checkout_sessions", sourceIDColumn: "order_id", monolithTable: "order_checkout_sessions", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'checkout_url'", projectionDistinct: false, hasOutbox: true},
 	{name: "order_delivery", sourceDB: "order_service", sourceTable: "order_deliveries", sourceIDColumn: "order_id", monolithTable: "order_deliveries", mappingType: "order", mappingColumn: "order_id", outboxType: "orders", outboxFilter: "payload ? 'delivery_message'", projectionDistinct: false, hasOutbox: true},
@@ -177,7 +179,19 @@ func (a *sqlAuditor) auditEntity(ctx context.Context, monolith *sql.DB, spec ent
 		return result, nil
 	}
 	ids := "{" + strings.Join(sourceIDs, ",") + "}"
-	if spec.projectionDirect {
+	if spec.projectionParentIDColumn != "" && spec.projectionChildIDColumn != "" {
+		pairs, pairErr := sourceCompositeIDs(ctx, db, spec, started, finished)
+		if pairErr != nil {
+			return result, pairErr
+		}
+		if len(pairs) != 0 {
+			pairArray := "{" + strings.Join(pairs, ",") + "}"
+			query := compositeProjectionCountQuery(spec)
+			if err = monolith.QueryRowContext(ctx, query, pairArray, spec.projectionParentMappingType, spec.projectionChildMappingType, spec.projectionAliasType).Scan(&result.MonolithCount); err != nil {
+				return result, fmt.Errorf("count composite monolith projection: %w", err)
+			}
+		}
+	} else if spec.projectionDirect {
 		monolithQuery := "select count(distinct t." + spec.mappingColumn + ") from " + spec.monolithTable + " t where t." + spec.mappingColumn + " = any($1::text[])"
 		if err = monolith.QueryRowContext(ctx, monolithQuery, ids).Scan(&result.MonolithCount); err != nil {
 			return result, fmt.Errorf("count monolith projection: %w", err)
@@ -228,6 +242,10 @@ func projectionCountQuery(spec entitySpec, projectionCount string) string {
 	return "select " + projectionCount + " from migration_id_mapping m join " + spec.monolithTable + " t on t." + spec.mappingColumn + " = m.legacy_id where " + entityPredicate + " and m.uuid_id = any($2::uuid[])"
 }
 
+func compositeProjectionCountQuery(spec entitySpec) string {
+	return "select count(*) from migration_id_mapping parent_map join migration_id_mapping child_map on child_map.entity_type IN ($3,$4) join " + spec.monolithTable + " t on t." + spec.projectionParentIDColumn + "=parent_map.legacy_id and t." + spec.projectionChildIDColumn + "=child_map.legacy_id where parent_map.entity_type=$2 and (parent_map.uuid_id::text || ':' || child_map.uuid_id::text)=any($1::text[])"
+}
+
 func projectionMappingType(spec entitySpec) string {
 	if spec.projectionMappingType != "" {
 		return spec.projectionMappingType
@@ -261,6 +279,30 @@ func sourceIDsForColumn(ctx context.Context, db *sql.DB, spec entitySpec, idColu
 		return nil, fmt.Errorf("read source identities: %w", err)
 	}
 	return ids, nil
+}
+
+func sourceCompositeIDs(ctx context.Context, db *sql.DB, spec entitySpec, started, finished string) ([]string, error) {
+	query := "select distinct " + spec.projectionParentIDColumn + "::text || ':' || " + spec.projectionChildIDColumn + "::text from " + spec.sourceTable + " where created_at >= $1 and created_at <= $2"
+	if spec.sourceFilter != "" {
+		query += " and " + spec.sourceFilter
+	}
+	rows, err := db.QueryContext(ctx, query, started, finished)
+	if err != nil {
+		return nil, fmt.Errorf("list composite source identities: %w", err)
+	}
+	defer rows.Close()
+	pairs := make([]string, 0)
+	for rows.Next() {
+		var pair string
+		if err := rows.Scan(&pair); err != nil {
+			return nil, fmt.Errorf("scan composite source identity: %w", err)
+		}
+		pairs = append(pairs, pair)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read composite source identities: %w", err)
+	}
+	return pairs, nil
 }
 
 func serviceURL(host string, port int, db string) string {

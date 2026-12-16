@@ -1,34 +1,87 @@
 package http
 
-import "github.com/ofm-microservices/ofm-experiment-service/internal/application"
 import "fmt"
 
 templ Home(data DashboardData) {
-<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>OFM Experiment Service</title><script src="https://unpkg.com/htmx.org@2.0.4"></script><style>body{margin:0;background:#f4f6f8;color:#17202a;font-family:system-ui,sans-serif}main{max-width:1500px;margin:0 auto;padding:42px 24px;text-align:left}h1{text-align:center}.toolbar{display:grid;grid-template-columns:repeat(5,minmax(150px,1fr));gap:16px;margin:28px 0;text-align:left}.toolbar label{display:flex;flex-direction:column;gap:6px;font-size:14px}.toolbar input,.toolbar select,.toolbar button{padding:9px 12px;border:1px solid #c8d0d8;border-radius:6px;font:inherit;background:#fff}.toolbar .section{grid-column:1/-1;color:#9a3412;font-size:16px;font-weight:700;border-bottom:2px solid #fed7aa;padding-bottom:8px;margin-top:6px}.toolbar .wide{grid-column:span 2}.toolbar .check{flex-direction:row;align-items:center;padding-top:26px}.toolbar button{grid-column:1/-1;background:#1769aa;color:white;border:0;cursor:pointer;height:44px;font-weight:600}.search{display:flex;gap:10px;align-items:end;margin:22px 0}.search label{display:flex;flex-direction:column;gap:6px;flex:1}.search input{padding:10px 12px;border:1px solid #c8d0d8;border-radius:6px;font:inherit}.button{display:inline-block;padding:9px 12px;border:0;border-radius:6px;background:#1769aa;color:white;text-decoration:none;font:inherit;cursor:pointer}.columns{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(360px,1fr);gap:20px;align-items:start}.panel{background:#fff;border:1px solid #dfe5ea;border-radius:10px;padding:18px;box-shadow:0 2px 8px #0001;overflow:auto}.panel h2{margin:0 0 14px}.panel table{box-shadow:none}table{width:100%;border-collapse:collapse;background:white;text-align:left}th,td{padding:10px;border-bottom:1px solid #e5e7eb;white-space:nowrap}.state{font-weight:700}.PASS{color:#18794e}.FAIL,.FAILED{color:#b42318}.RUNNING{color:#9a6700}a{color:#1769aa}.muted{color:#667085;font-size:13px}@media(max-width:1050px){.columns{grid-template-columns:1fr}.toolbar{grid-template-columns:repeat(2,minmax(150px,1fr))}.toolbar .wide{grid-column:span 2}}@media(max-width:560px){.toolbar{grid-template-columns:1fr}.toolbar .wide{grid-column:span 1}.search{display:block}.search .button{margin-top:8px}}</style></head><body><main>
+<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>OFM Experiment Service</title><script src="https://unpkg.com/htmx.org@2.0.4"></script><style>body{margin:0;background:#f4f6f8;color:#17202a;font-family:system-ui,sans-serif}main{max-width:1500px;margin:0 auto;padding:42px 24px;text-align:left}h1{text-align:center}.toolbar{display:grid;grid-template-columns:repeat(5,minmax(150px,1fr));gap:16px;margin:28px 0;text-align:left}.toolbar label{display:flex;flex-direction:column;gap:6px;font-size:14px}.toolbar [hidden]{display:none}.toolbar input,.toolbar select,.toolbar button{padding:9px 12px;border:1px solid #c8d0d8;border-radius:6px;font:inherit;background:#fff}.toolbar .section{grid-column:1/-1;color:#9a3412;font-size:16px;font-weight:700;border-bottom:2px solid #fed7aa;padding-bottom:8px;margin-top:6px}.toolbar .wide{grid-column:span 2}.toolbar .check{flex-direction:row;align-items:center;padding-top:26px}.toolbar button{grid-column:1/-1;background:#1769aa;color:white;border:0;cursor:pointer;height:44px;font-weight:600}.search{display:flex;gap:10px;align-items:end;margin:22px 0}.search label{display:flex;flex-direction:column;gap:6px;flex:1}.search input{padding:10px 12px;border:1px solid #c8d0d8;border-radius:6px;font:inherit}.button{display:inline-block;padding:9px 12px;border:0;border-radius:6px;background:#1769aa;color:white;text-decoration:none;font:inherit;cursor:pointer}.columns{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(360px,1fr);gap:20px;align-items:start}.panel{background:#fff;border:1px solid #dfe5ea;border-radius:10px;padding:18px;box-shadow:0 2px 8px #0001;overflow:auto}.panel h2{margin:0 0 14px}.panel table{box-shadow:none}table{width:100%;border-collapse:collapse;background:white;text-align:left}th,td{padding:10px;border-bottom:1px solid #e5e7eb;white-space:nowrap}.state{font-weight:700}.PASS{color:#18794e}.FAIL,.FAILED{color:#b42318}.RUNNING{color:#9a6700}a{color:#1769aa}.muted{color:#667085;font-size:13px}@media(max-width:1050px){.columns{grid-template-columns:1fr}.toolbar{grid-template-columns:repeat(2,minmax(150px,1fr))}.toolbar .wide{grid-column:span 2}}@media(max-width:560px){.toolbar{grid-template-columns:1fr}.toolbar .wide{grid-column:span 1}.search{display:block}.search .button{margin-top:8px}}</style></head><body><main>
 <style>.pagination{display:flex;justify-content:center;align-items:center;gap:12px;min-height:44px;margin-top:16px}.pagination .button{min-width:82px;text-align:center}.empty-row td{height:42px;padding:0;border-bottom:1px solid #e5e7eb}</style>
+<style>.runs-table-scroll{width:100%;overflow-x:auto;overscroll-behavior-inline:contain}.runs-table-scroll-top{height:18px;overflow-y:hidden;margin-bottom:8px}.runs-table-scroll-spacer{height:1px}.runs-table{width:max-content;min-width:1900px}.runs-table th,.runs-table td{padding:10px 12px}.runs-table th{position:sticky;top:0;background:#f8fafc;z-index:1}.run-open{margin-left:12px}</style>
+<style>.toolbar button:disabled{opacity:.7;cursor:wait}.start-status{display:none;grid-column:1/-1;color:#667085;font-size:14px}.start-status.htmx-request{display:block}</style>
 <h1>OFM Experiment Service</h1>
- <form class="toolbar" hx-post="/runs" hx-target="#dashboard-tables" hx-swap="outerHTML">
+ <form class="toolbar" hx-post="/runs" hx-target="#dashboard-tables" hx-swap="outerHTML" hx-sync="this:drop" hx-disabled-elt="find button[type=submit]" hx-indicator="#start-experiment-status">
 <input name="workload" type="hidden" value="full-system"/><input name="profile" type="hidden" value="mixed"/>
-<label>Read RPS<input name="read_rps" type="number" min="0" value="10"/></label><label>Write RPS<input name="write_rps" type="number" min="0" value="3"/></label>
-<label>Minutes<input name="minutes" type="number" min="1" value="5"/></label>
+<label>Read RPS<input name="read_rps" type="text" inputmode="numeric" pattern="[0-9]+" min="0" value="10" required/></label><label>Write RPS<input name="write_rps" type="text" inputmode="numeric" pattern="[0-9]+" min="0" value="3" required/></label>
+<label>Minutes<input name="minutes" type="text" inputmode="numeric" pattern="[0-9]+" min="1" value="5" required/></label>
 <label class="section">Fault injection and recovery</label>
-<label>Fault profile<select name="fault_profile"><option value="none">None</option><option value="service-down">Service down (k3d controller)</option><option value="delay">Delay</option><option value="error">Error</option><option value="mixed" selected>Mixed</option></select></label><label>Outage target<input name="fault_target" value="gig-service"/></label><label>Error rate %<input name="fault_rate" type="number" min="0" max="100" step="0.1" value="5"/></label>
-<button type="submit">Start experiment</button></form>
-<script>document.addEventListener('change',function(e){if(e.target.name==='fault_profile'&&(e.target.value==='mixed'||e.target.value==='service-down')){document.querySelector('[name="fault_target"]').value='gig-service';}});</script>
-<form class="search" hx-get="/runs" hx-target="#dashboard-tables" hx-trigger="submit, keyup changed delay:300ms from:#run-search"><label>Search experiment runs by ID<input id="run-search" name="query" value={ data.Query } placeholder="01a0..." autocomplete="off"/></label><input type="hidden" name="page" value="1"/><button class="button" type="submit">Search</button></form>
+<label>Fault profile<select name="fault_profile"><option value="none">None</option><option value="service-down">Service down (k3d controller)</option><option value="error">Error</option><option value="mixed" selected>Mixed</option></select></label><label data-fault-field="target">Outage target<select name="fault_target"><option value="gig-service" selected>gig-service</option><option value="chat-service">chat-service</option><option value="file-service">file-service</option><option value="order-service">order-service</option><option value="payment-service">payment-service</option><option value="review-service">review-service</option><option value="user-service">user-service</option><option value="auth-service">auth-service</option><option value="registration-saga-service">registration-saga-service</option><option value="order-saga-service">order-saga-service</option></select></label><label data-fault-field="rate">Error rate %<input name="fault_rate" type="text" inputmode="numeric" pattern="[0-9]+" min="0" max="100" value="5" required/></label>
+<button type="submit">Start experiment</button><span id="start-experiment-status" class="start-status htmx-indicator" role="status" aria-live="polite">Starting experiment… waiting for workload setup.</span></form>
+<script>(function(){const form=document.querySelector('.toolbar');if(!form)return;const profile=form.querySelector('[name="fault_profile"]');const target=form.querySelector('[data-fault-field="target"]');const rate=form.querySelector('[data-fault-field="rate"]');const update=()=>{const value=profile.value;const showTarget=value==='service-down'||value==='mixed';const showRate=value==='error'||value==='mixed';target.hidden=!showTarget;target.querySelector('select').disabled=!showTarget;rate.hidden=!showRate;rate.querySelector('input').disabled=!showRate};form.querySelectorAll('input[inputmode="numeric"]').forEach(input=>{input.addEventListener('input',()=>{input.value=input.value.replace(/[^0-9]/g,'')})});profile.addEventListener('change',update);update()})();</script>
+<form class="search" hx-get="/runs" hx-target="#dashboard-tables" hx-trigger="submit, keyup changed delay:300ms from:#run-search"><label>Search experiment runs by ID<input id="run-search" name="query" value={ data.Query } autocomplete="off"/></label><input type="hidden" name="page" value="1"/><button class="button" type="submit">Search</button></form>
 @DashboardTables(data)
 </main></body></html>
 }
 
 templ DashboardTables(data DashboardData) {
-<div id="dashboard-tables" hx-get={ dashboardURL(data.Query, data.Page) } hx-trigger="every 5s" hx-select="#dashboard-tables" hx-swap="outerHTML"><section class="panel"><h2>Experiment runs</h2><table><thead><tr><th>Run ID</th><th>Started</th><th>Verdict</th><th>Checks failed</th><th>Projection failures</th><th>Flows</th></tr></thead><tbody>
+<div id="dashboard-tables" hx-get={ dashboardURL(data.Query, data.Page) } hx-trigger="every 5s" hx-select="#dashboard-tables" hx-swap="outerHTML"><section class="panel"><h2>Experiment runs</h2><div class="runs-table-scroll runs-table-scroll-top" aria-hidden="true"><div class="runs-table-scroll-spacer"></div></div><div class="runs-table-scroll runs-table-scroll-bottom"><table class="runs-table"><thead><tr><th>ID</th><th>Verdict</th><th>HTTP<br/>Latency<br/>p95</th><th>Total successful<br/>HTTP requests</th><th>Microservices<br/>successful<br/>requests</th><th>Monolith<br/>successful<br/>requests</th><th>Checks<br/>failed</th><th>Projection<br/>failures</th><th>Read<br/>RPS</th><th>Write<br/>RPS</th><th>Minutes</th><th>Outage target</th><th>Error<br/>rate %</th></tr></thead><tbody>
 for _, run := range data.Runs {
-<tr><td><a href={ templ.URL("/runs/"+run.RunID) }>{ run.RunID }</a></td><td>{ run.StartedAt }</td><td class={ "state "+run.Verdict }>{ run.Verdict }</td><td>{ fmt.Sprint(run.ChecksFailed) }</td><td>{ fmt.Sprint(run.ProjectionFailures) }</td><td>{ fmt.Sprint(run.CompletedFlows) }</td></tr>
+<tr><td>{ run.RunID }<a class="button run-open" href={ templ.URL("/runs/"+run.RunID) }>Open</a></td><td class={ "state "+run.Verdict }>{ run.Verdict }</td><td>{ fmt.Sprintf("%.0f ms", run.P95DurationMs) }</td><td>
+if run.HTTPRequestMetricsVersion >= 2 {
+{ fmt.Sprint(run.HTTPRequests) }
+} else {
+—
+}
+</td><td>
+if run.HTTPRequestMetricsVersion >= 2 {
+{ fmt.Sprint(run.MicroserviceHTTPRequests) }
+} else {
+—
+}
+</td><td>
+if run.HTTPRequestMetricsVersion >= 2 {
+{ fmt.Sprint(run.MonolithHTTPRequests) }
+} else {
+—
+}
+</td><td>{ fmt.Sprint(run.ChecksFailed) }</td><td>{ fmt.Sprint(run.ProjectionFailures) }</td><td>
+if run.RunParametersAvailable > 0 {
+{ fmt.Sprint(run.ReadRPS) }
+} else {
+—
+}
+</td><td>
+if run.RunParametersAvailable > 0 {
+{ fmt.Sprint(run.WriteRPS) }
+} else {
+—
+}
+</td><td>
+if run.RunParametersAvailable > 0 {
+{ fmt.Sprint(run.DurationMinutes) }
+} else {
+—
+}
+</td><td>
+if run.RunParametersAvailable > 0 {
+if run.OutageTarget == "" {
+none
+} else {
+{ run.OutageTarget }
+}
+} else {
+—
+}
+</td><td>
+if run.RunParametersAvailable > 0 {
+{ fmt.Sprintf("%g", run.FaultRate) }
+} else {
+—
+}
+</td></tr>
 }
 for i := len(data.Runs); i < dashboardPageSize; i++ {
-<tr class="empty-row" aria-hidden="true"><td colspan="6">&nbsp;</td></tr>
+<tr class="empty-row" aria-hidden="true"><td colspan="13">&nbsp;</td></tr>
 }
-</tbody></table><nav class="pagination" aria-label="Experiment run pages">
+</tbody></table></div><script>(function(){const findScrollbars=()=>{const root=document.getElementById('dashboard-tables');if(!root)return;const top=root.querySelector('.runs-table-scroll-top');const bottom=root.querySelector('.runs-table-scroll-bottom');const spacer=root.querySelector('.runs-table-scroll-spacer');if(!top||!bottom||!spacer)return;const width=bottom.scrollWidth;if(spacer.style.width!==width+'px')spacer.style.width=width+'px';const maxScroll=Math.max(0,width-bottom.clientWidth);const savedScroll=Math.min(window.experimentRunScrollLeft||0,maxScroll);top.scrollLeft=savedScroll;bottom.scrollLeft=savedScroll;if(!top.dataset.syncBound){top.dataset.syncBound='true';top.addEventListener('scroll',()=>{window.experimentRunScrollLeft=top.scrollLeft;if(bottom.scrollLeft!==top.scrollLeft)bottom.scrollLeft=top.scrollLeft},{passive:true});bottom.addEventListener('scroll',()=>{window.experimentRunScrollLeft=bottom.scrollLeft;if(top.scrollLeft!==bottom.scrollLeft)top.scrollLeft=bottom.scrollLeft},{passive:true})}};findScrollbars();if(!window.experimentRunScrollbarObserver){window.experimentRunScrollbarObserver=new MutationObserver(findScrollbars);window.experimentRunScrollbarObserver.observe(document.body,{childList:true,subtree:true});window.addEventListener('resize',findScrollbars)}})();</script><nav class="pagination" aria-label="Experiment run pages">
 if data.HasPrevious {
 <a class="button" hx-get={ dashboardURL(data.Query, data.Page-1) } hx-push-url={ dashboardURL(data.Query, data.Page-1) } hx-target="#dashboard-tables" hx-select="#dashboard-tables" hx-swap="outerHTML" href={ templ.URL(dashboardURL(data.Query, data.Page-1)) }>Previous</a>
 }
@@ -42,29 +95,29 @@ if data.HasNext {
 templ Button(label string, method string, target string) { <button class="button" hx-delete={ method } hx-confirm="Stop this experiment?" hx-target={ target } hx-swap="outerHTML">{ label }</button> }
 templ LinkButton(label string, href string) { <a class="button button-link" href={ templ.URL(href) } target="_blank" rel="noopener">{ label }</a> }
 
-templ RunDetails(run application.Run, payload string) {
-<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Experiment — { run.Verdict }</title><style>body{margin:0;background:#f4f6f8;font-family:system-ui,sans-serif}main{max-width:900px;margin:0 auto;padding:48px 24px;text-align:center}pre{padding:20px;background:#17202a;color:#e8eef2;border-radius:8px;text-align:left;overflow:auto}.button{display:inline-block;padding:9px 12px;border-radius:6px;background:#1769aa;color:white;text-decoration:none;margin:4px}a{color:#1769aa}.PASS{color:#18794e}.FAIL{color:#b42318}</style></head><body>@RunDetailsContent(run,payload)</body></html>
+templ ExperimentDetails(data ExperimentDetailsData) {
+<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Experiment — { data.State }</title><script src="https://unpkg.com/htmx.org@2.0.4"></script><script>document.addEventListener('htmx:afterSwap',function(){const state=document.querySelector('main .state');if(state)document.title='Experiment — '+state.textContent.trim()});</script><style>body{margin:0;background:#f4f6f8;font-family:system-ui,sans-serif}main{max-width:900px;margin:0 auto;padding:48px 24px;text-align:center}pre{padding:20px;background:#17202a;color:#e8eef2;border-radius:8px;text-align:left;overflow:auto}.button{display:inline-block;padding:9px 12px;border-radius:6px;background:#1769aa;color:white;text-decoration:none;margin:4px}a{color:#1769aa}.PASS{color:#18794e}.FAIL,.FAILED{color:#b42318}.RUNNING,.PENDING{color:#9a6700}</style></head><body>@ExperimentDetailsContent(data)</body></html>
 }
 
-templ RunDetailsContent(run application.Run, payload string) {
-<main><h1>Experiment — <span class={ "state "+run.Verdict }>{ run.Verdict }</span></h1><p>Run ID: { run.RunID }</p><p>Checks failed: { fmt.Sprint(run.ChecksFailed) } · Projection failures: { fmt.Sprint(run.ProjectionFailures) } · Completed flows: { fmt.Sprint(run.CompletedFlows) }</p><p><a class="button" href={ templ.URL("http://grafana.localhost/d/ofm-experiments?var-run_id="+run.RunID) }>Open in Grafana</a></p><pre>{ payload }</pre><p><a href="/">Back to runner</a></p></main>
-}
-
-templ Details(job application.Job, payload string) {
-<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Experiment — { job.State }</title><script src="https://unpkg.com/htmx.org@2.0.4"></script><style>body{margin:0;background:#f4f6f8;font-family:system-ui,sans-serif}main{max-width:760px;margin:0 auto;padding:48px 24px;text-align:center}pre{padding:20px;background:#17202a;color:#e8eef2;border-radius:8px;text-align:left;overflow:auto}.button{display:inline-block;padding:9px 12px;border-radius:6px;background:#1769aa;color:white;text-decoration:none;margin:4px}a{color:#1769aa}</style></head><body>@DetailsContent(job,payload)</body></html>
-}
-
-templ DetailsContent(job application.Job, payload string) {
-<main hx-get={ "/runs/"+job.Name } hx-trigger="every 1s" hx-target="this" hx-swap="outerHTML"><h1>Experiment — <span class={ "state "+job.State }>{ job.State }</span></h1><p>{ job.Message }</p><p>@LinkButton("Open in Grafana", "http://grafana.localhost/d/ofm-experiments?var-run_id="+job.RunID)</p>
-if job.State == "PENDING" || job.State == "RUNNING" {
-if job.DurationSeconds > 0 {
-<p>Time remaining: { fmt.Sprint(job.RemainingSeconds) } seconds</p>
+templ ExperimentDetailsContent(data ExperimentDetailsData) {
+if data.PollURL != "" {
+<main hx-get={ data.PollURL } hx-trigger="every 1s" hx-target="this" hx-swap="outerHTML">@ExperimentDetailsBody(data)</main>
 } else {
-<p>Capacity ramp-up in progress — waiting for the 90% CPU limit.</p>
+<main>@ExperimentDetailsBody(data)</main>
 }
 }
-if job.State == "PENDING" || job.State == "RUNNING" {
-@Button("Stop", "/runs/"+job.Name, "main")
+
+templ ExperimentDetailsBody(data ExperimentDetailsData) {
+<h1>Experiment — <span class={ "state "+data.State }>{ data.State }</span></h1><p>Run ID: { data.RunID }</p>
+if data.Summary != "" {
+<p>{ data.Summary }</p>
 }
-<pre>{ payload }</pre><p><a href="/">Back to runner</a></p></main>
+if data.DurationInfo != "" {
+<p>{ data.DurationInfo }</p>
+}
+<p>@LinkButton("Open in Grafana", "http://grafana.localhost/d/ofm-experiments?var-run_id="+data.RunID)</p>
+if data.StopURL != "" {
+@Button("Stop", data.StopURL, "main")
+}
+<pre>{ data.Payload }</pre><p><a href="/">Back to runner</a></p>
 }

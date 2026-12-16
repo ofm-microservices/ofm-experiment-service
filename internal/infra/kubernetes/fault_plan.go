@@ -24,3 +24,12 @@ func resolveFaultPlan(profile, target string) faultPlan {
 	}
 	return faultPlan{InjectionTarget: target}
 }
+
+func shouldCreateUsers(outageTarget string) bool {
+	return true
+}
+
+func requiresIdentitySetupGate(outageTarget string) bool {
+	target := strings.ToLower(strings.TrimSpace(outageTarget))
+	return target == "user-service" || target == "user"
+}

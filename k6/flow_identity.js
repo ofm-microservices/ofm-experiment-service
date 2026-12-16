@@ -14,3 +14,16 @@ export function createFlowIdentities(createUser) {
 
   return { seller, buyer };
 }
+
+export function registrationOwnerFromHeaders(headers = {}) {
+  const fallbackAccepted = headers['X-Fallback-Accepted'] ?? headers['x-fallback-accepted'];
+  const migrationOwner = headers['X-Migration-Owner'] ?? headers['x-migration-owner'];
+  if (String(migrationOwner || '').toLowerCase() === 'monolith' || String(fallbackAccepted || '').toLowerCase() === 'true') {
+    return 'monolith';
+  }
+  return 'microservice';
+}
+
+export function shouldUseSignInProbe(createUsers) {
+  return !createUsers;
+}

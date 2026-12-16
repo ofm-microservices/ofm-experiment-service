@@ -62,18 +62,34 @@ func TestOrderQuestionChildAuditsIncludeLegacyGigQuestionIdentityAlias(t *testin
 			if spec.sourceIDColumn != "question_id" {
 				t.Errorf("source identity column = %q, want question_id", spec.sourceIDColumn)
 			}
-			query := projectionCountQuery(spec, "count(distinct m.uuid_id)")
-			if !strings.Contains(query, "t.question_id = m.legacy_id") {
-				t.Errorf("projection query joins the wrong child identity: %s", query)
-			}
 			if spec.mappingType != "question" {
 				t.Errorf("mapping identity type = %q, want question", spec.mappingType)
 			}
 			if spec.projectionAliasType != "gig" {
 				t.Errorf("projection identity alias = %q, want gig", spec.projectionAliasType)
 			}
-			if !spec.projectionDistinct || !strings.Contains(query, "m.entity_type IN ($1,$3)") {
-				t.Errorf("projection query must count distinct UUIDs through both mapping aliases: %s", query)
+			if name == "order_question_snapshot" {
+				query := compositeProjectionCountQuery(spec)
+				if spec.projectionParentIDColumn != "order_id" || spec.projectionChildIDColumn != "question_id" {
+					t.Errorf("snapshot identity = (%q, %q), want (order_id, question_id)", spec.projectionParentIDColumn, spec.projectionChildIDColumn)
+				}
+				for _, part := range []string{"count(*)", "t.order_id=parent_map.legacy_id", "t.question_id=child_map.legacy_id", "child_map.entity_type IN ($3,$4)", "parent_map.uuid_id::text || ':' || child_map.uuid_id::text"} {
+					if !strings.Contains(query, part) {
+						t.Errorf("composite projection query lacks %q: %s", part, query)
+					}
+				}
+				if spec.projectionDistinct {
+					t.Errorf("snapshot projection must count composite rows rather than distinct question mappings")
+				}
+			}
+			if name == "order_requirement_answer" {
+				query := projectionCountQuery(spec, "count(distinct m.uuid_id)")
+				if !strings.Contains(query, "t.question_id = m.legacy_id") {
+					t.Errorf("projection query joins the wrong child identity: %s", query)
+				}
+				if !spec.projectionDistinct || !strings.Contains(query, "m.entity_type IN ($1,$3)") {
+					t.Errorf("requirement answers must count distinct UUIDs through both mapping aliases: %s", query)
+				}
 			}
 		})
 	}

@@ -24,7 +24,10 @@ func main() {
 		panic(err)
 	}
 	defer log.Sync()
-	runner := kubernetes.NewRunner(os.Getenv("RUNNER_NAMESPACE"), os.Getenv("K6_IMAGE"), log)
+	runner, err := kubernetes.NewRunner(os.Getenv("RUNNER_NAMESPACE"), os.Getenv("K6_IMAGE"), log)
+	if err != nil {
+		log.Fatal("Kubernetes runner construction failed", zap.Error(err))
+	}
 	svc, err := application.New(runner, log)
 	if err != nil {
 		log.Fatal("application construction failed", zap.Error(err))

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createFlowIdentities, createIdentitySuffix } from './flow_identity.js';
+import { createFlowIdentities, createIdentitySuffix, registrationOwnerFromHeaders, shouldUseSignInProbe } from './flow_identity.js';
 
 describe('full-system flow identities', () => {
   it('creates unique identity suffixes without depending on per-iteration k6 globals', () => {
@@ -29,5 +29,14 @@ describe('full-system flow identities', () => {
       return { token: '' };
     }), /seller registration failed/);
     assert.deepEqual(registered, ['seller']);
+  });
+
+  it('keeps a monolith-fallback registration on the monolith-issued session token', () => {
+    assert.equal(registrationOwnerFromHeaders({ 'X-Fallback-Accepted': 'true' }), 'monolith');
+    assert.equal(registrationOwnerFromHeaders({ 'x-fallback-accepted': 'true' }), 'monolith');
+    assert.equal(registrationOwnerFromHeaders({}), 'microservice');
+    assert.equal(registrationOwnerFromHeaders({ 'X-Fallback-Accepted': 'false' }), 'microservice');
+    assert.equal(shouldUseSignInProbe(true), false, 'a token returned by completed registration is already the authenticated session');
+    assert.equal(shouldUseSignInProbe(false), true, 'fixture identities still exercise the sign-in endpoint');
   });
 });
