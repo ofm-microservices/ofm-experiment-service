@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/ofm-microservices/ofm-experiment-service/internal/application"
 	"github.com/ofm-microservices/ofm-experiment-service/internal/infra/projectionaudit"
 	"github.com/segmentio/kafka-go"
@@ -25,14 +24,16 @@ import (
 )
 
 type client struct {
-	namespace, image, api, token, ca, clickhouse string
-	clickhouseUser, clickhousePassword           string
-	kafkaBrokers                                 string
-	auditor                                      projectionaudit.Auditor
-	http                                         *http.Client
-	log                                          *zap.Logger
-	persistMu                                    sync.Mutex
-	persisting                                   map[string]struct{}
+	namespace, image, api, token, ca, clickhouse, prometheus string
+	clickhouseUser, clickhousePassword                       string
+	kafkaBrokers                                             string
+	auditor                                                  projectionaudit.Auditor
+	http                                                     *http.Client
+	log                                                      *zap.Logger
+	runIDs                                                   RunIDGenerator
+	persistMu                                                sync.Mutex
+	persisting                                               map[string]struct{}
+	projectionAuditPollInterval                              time.Duration
 }
 
 var errRecoveryEvidencePending = errors.New("recovery evidence pending")
@@ -51,7 +52,7 @@ type horizontalPodAutoscalerObject struct {
 }
 
 // NewRunner creates a service-account Kubernetes adapter for Job lifecycle operations.
-func NewRunner(namespace, image string, log *zap.Logger) application.JobRunner {
+func NewRunner(namespace, image string, log *zap.Logger) (application.JobRunner, error) {
 	if namespace == "" {
 		namespace = "ofm"
 	}
@@ -66,7 +67,13 @@ func NewRunner(namespace, image string, log *zap.Logger) application.JobRunner {
 		pool.AppendCertsFromPEM(cert)
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}}
-	return &client{namespace: namespace, image: image, clickhouse: os.Getenv("CLICKHOUSE_URL"), clickhouseUser: os.Getenv("CLICKHOUSE_USER"), clickhousePassword: os.Getenv("CLICKHOUSE_PASSWORD"), kafkaBrokers: strings.TrimSpace(os.Getenv("KAFKA_BROKERS")), auditor: projectionaudit.NewSQL(), api: "https://" + os.Getenv("KUBERNETES_SERVICE_HOST") + ":" + os.Getenv("KUBERNETES_SERVICE_PORT_HTTPS"), token: read("/var/run/secrets/kubernetes.io/serviceaccount/token"), ca: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt", http: &http.Client{Transport: transport, Timeout: 15 * time.Second}, log: log, persisting: make(map[string]struct{})}
+	runner := &client{namespace: namespace, image: image, clickhouse: os.Getenv("CLICKHOUSE_URL"), prometheus: strings.TrimRight(strings.TrimSpace(os.Getenv("PROMETHEUS_URL")), "/"), clickhouseUser: os.Getenv("CLICKHOUSE_USER"), clickhousePassword: os.Getenv("CLICKHOUSE_PASSWORD"), kafkaBrokers: strings.TrimSpace(os.Getenv("KAFKA_BROKERS")), auditor: projectionaudit.NewSQL(), api: "https://" + os.Getenv("KUBERNETES_SERVICE_HOST") + ":" + os.Getenv("KUBERNETES_SERVICE_PORT_HTTPS"), token: read("/var/run/secrets/kubernetes.io/serviceaccount/token"), ca: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt", http: &http.Client{Transport: transport, Timeout: 15 * time.Second}, log: log, persisting: make(map[string]struct{})}
+	runIDs, err := newRunIDGenerator(runner)
+	if err != nil {
+		return nil, err
+	}
+	runner.runIDs = runIDs
+	return runner, nil
 }
 
 // ListRuns reads durable experiment results from ClickHouse. Kubernetes jobs
@@ -84,14 +91,14 @@ func (c *client) ListRuns(ctx context.Context, search string, page int, pageSize
 		filter = " WHERE run_id ILIKE '%" + strings.ReplaceAll(value, "'", "''") + "%'"
 	}
 	offset := (page - 1) * pageSize
-	query := fmt.Sprintf("SELECT run_id, toString(started_at) AS started_at, toString(finished_at) AS finished_at, status, verdict, checks_failed, projection_failures, projection_pending, JSONExtractInt(result_json, 'full_system_completed_flows') AS completed_flows, p95_duration_ms FROM ofm_load_test_runs%s ORDER BY started_at DESC LIMIT %d OFFSET %d FORMAT JSONEachRow", filter, pageSize+1, offset)
+	query := fmt.Sprintf("SELECT run_id, toString(started_at) AS started_at, toString(finished_at) AS finished_at, status, verdict, checks_failed, projection_failures, projection_pending, JSONExtractInt(result_json, 'full_system_completed_flows') AS completed_flows, p95_duration_ms, http_requests, microservice_http_requests, monolith_http_requests, http_request_metrics_available, http_request_metrics_version, read_rps, write_rps, intDiv(duration_seconds, 60) AS duration_minutes, fault_outage_target, fault_rate, run_parameters_available FROM ofm_load_test_runs%s ORDER BY started_at DESC LIMIT %d OFFSET %d FORMAT JSONEachRow", filter, pageSize+1, offset)
 	return c.queryRuns(ctx, query)
 }
 
 // GetRun reads one durable experiment result by its run identifier.
 func (c *client) GetRun(ctx context.Context, runID string) (application.Run, error) {
 	value := strings.ReplaceAll(strings.TrimSpace(runID), "'", "''")
-	query := "SELECT run_id, toString(started_at) AS started_at, toString(finished_at) AS finished_at, status, verdict, checks_failed, projection_failures, projection_pending, JSONExtractInt(result_json, 'full_system_completed_flows') AS completed_flows, p95_duration_ms FROM ofm_load_test_runs WHERE run_id='" + value + "' ORDER BY started_at DESC LIMIT 1 FORMAT JSONEachRow"
+	query := "SELECT run_id, toString(started_at) AS started_at, toString(finished_at) AS finished_at, status, verdict, checks_failed, projection_failures, projection_pending, JSONExtractInt(result_json, 'full_system_completed_flows') AS completed_flows, p95_duration_ms, http_requests, microservice_http_requests, monolith_http_requests, http_request_metrics_available, http_request_metrics_version, read_rps, write_rps, intDiv(duration_seconds, 60) AS duration_minutes, fault_outage_target, fault_rate, run_parameters_available FROM ofm_load_test_runs WHERE run_id='" + value + "' ORDER BY started_at DESC LIMIT 1 FORMAT JSONEachRow"
 	runs, err := c.queryRuns(ctx, query)
 	if err != nil {
 		return application.Run{}, err
@@ -132,6 +139,9 @@ func (c *client) queryRuns(ctx context.Context, query string) ([]application.Run
 			}
 			return nil, err
 		}
+		if run.HTTPRequestMetricsVersion >= 2 {
+			run.HTTPRequests = run.MicroserviceHTTPRequests + run.MonolithHTTPRequests
+		}
 		runs = append(runs, run)
 	}
 }
@@ -161,7 +171,7 @@ func (c *client) request(ctx context.Context, method, path string, body any, out
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("kubernetes %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return &kubernetesAPIError{code: resp.StatusCode, status: resp.Status, body: strings.TrimSpace(string(b))}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
@@ -225,7 +235,24 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 			}
 		}
 	}
-	run := newRunID()
+	if strings.EqualFold(in.Workload, "full-system") {
+		// Full-system uses separate arrival-rate scenarios for reads and writes.
+		// Their preallocated pools are derived from their rates in k6, so the
+		// shared maxVUs value must be large enough for the largest pool. Keep
+		// MAX_VUS as a floor/configuration default, but do not let it make a
+		// valid request-rate configuration fail during k6 option validation.
+		requestedVUs := in.ReadRPS
+		if in.WriteRPS > requestedVUs {
+			requestedVUs = in.WriteRPS
+		}
+		if requestedVUs > in.MaxVUs {
+			in.MaxVUs = requestedVUs
+		}
+	}
+	run, err := c.runIDs.Next(ctx)
+	if err != nil {
+		return application.Job{}, fmt.Errorf("allocate experiment run ID: %w", err)
+	}
 	name := run
 	if in.VUs < 1 {
 		in.VUs = 1
@@ -239,31 +266,23 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 	if in.Iterations < 1 {
 		in.Iterations = 1
 	}
+	faultPlan := resolveFaultPlan(in.FaultProfile, in.FaultTarget)
 	var faultRestore func()
 	var faultAt time.Duration
-	// Mixed injects the configured request-level fault rate.  Do not silently
-	// turn it into a full service outage: that made the default 5% experiment
-	// stop the target deployment for 30 seconds and caused false projection
-	// timeouts.  A service outage is explicit through service-down or FaultAt.
-	if (strings.EqualFold(in.FaultProfile, "service-down") || strings.TrimSpace(in.FaultAt) != "") && in.FaultTarget != "" && in.FaultTarget != "*" {
+	identitySetupGate := requiresIdentitySetupGate(faultPlan.OutageTarget) && strings.TrimSpace(in.FaultAt) == ""
+	if faultPlan.OutageTarget != "" && faultPlan.OutageTarget != "*" {
 		if parsed, err := time.ParseDuration(in.FaultAt); err == nil && parsed > 0 {
 			faultAt = parsed
-		} else {
-			restore, err := c.stopFaultTarget(ctx, in.FaultTarget)
+		} else if !identitySetupGate {
+			restore, err := c.stopFaultTarget(ctx, faultPlan.OutageTarget)
 			if err != nil {
-				return application.Job{}, fmt.Errorf("start mixed fault target: %w", err)
+				return application.Job{}, fmt.Errorf("stop fault target %q: %w", faultPlan.OutageTarget, err)
 			}
 			faultRestore = restore
 		}
 	}
-	createUsers := "true"
-	if strings.EqualFold(strings.TrimSpace(in.FaultTarget), "chat-service") || strings.EqualFold(strings.TrimSpace(in.FaultTarget), "chat") {
-		// Chat recovery needs a valid order/chat aggregate. Reuse the fixture
-		// identity for targeted fault tests instead of creating a new, still
-		// asynchronous registration/order graph in every VU.
-		createUsers = "false"
-	}
-	obj := map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": name, "namespace": c.namespace, "labels": map[string]string{"ofm.test.run_id": run}, "annotations": map[string]string{"ofm.experiment.duration_seconds": strconv.Itoa(durationSeconds(in.Duration)), "ofm.experiment.vus": strconv.Itoa(in.VUs), "ofm.experiment.rate": strconv.Itoa(in.TargetRPS), "ofm.experiment.target_rps": strconv.Itoa(in.TargetRPS), "ofm.experiment.profile": in.Profile}}, "spec": map[string]any{"backoffLimit": 0, "ttlSecondsAfterFinished": 3600, "template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"ofm.test.run_id": run}}, "spec": map[string]any{"restartPolicy": "Never", "containers": []any{map[string]any{"name": "k6", "image": c.image, "imagePullPolicy": "IfNotPresent", "command": []string{"k6", "run", "/work/full-system.js"}, "env": []map[string]string{{"name": "K6_TEST_RUN_ID", "value": run}, {"name": "K6_SCENARIO", "value": "full-system-" + run}, {"name": "OFM_FULL_K6_VUS", "value": fmt.Sprint(in.VUs)}, {"name": "OFM_FULL_K6_ITERATIONS", "value": fmt.Sprint(in.Iterations)}, {"name": "OFM_FULL_K6_MAX_DURATION", "value": in.Duration}, {"name": "OFM_FULL_K6_DURATION", "value": in.Duration}, {"name": "OFM_FULL_K6_RATE", "value": fmt.Sprint(in.Rate)}, {"name": "OFM_FULL_K6_PRE_ALLOCATED_VUS", "value": fmt.Sprint(in.PreAllocatedVUs)}, {"name": "OFM_FULL_K6_MAX_VUS", "value": fmt.Sprint(in.MaxVUs)}, {"name": "FAULT_PROFILE", "value": in.FaultProfile}, {"name": "FAULT_TARGET", "value": in.FaultTarget}, {"name": "FAULT_RATE", "value": fmt.Sprint(in.FaultRate)}, {"name": "FAULT_DELAY", "value": in.FaultDelay}, {"name": "FAULT_MAX_FAILURES", "value": fmt.Sprint(in.FaultMaxFailures)}, {"name": "FAULT_TTL", "value": in.FaultTTL}, {"name": "OFM_K6_ACCEPT_5XX", "value": strconv.FormatBool(in.Accept5xx)}, {"name": "OFM_K6_ALLOW_SLOW", "value": strconv.FormatBool(in.AllowSlow)}, {"name": "K6_CREATE_USERS", "value": createUsers}, {"name": "K6_TEST_PASSWORD", "value": "Password123!"}, {"name": "K6_BASE_URL", "value": "http://api-gateway:8080/api/v2"}, {"name": "K6_PAYMENT_URL", "value": "http://payment-service:8081/v1"}}}}}}}}
+	createUsers := strconv.FormatBool(shouldCreateUsers(faultPlan.OutageTarget))
+	obj := map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": name, "namespace": c.namespace, "labels": map[string]string{"ofm.test.run_id": run}, "annotations": map[string]string{"ofm.experiment.duration_seconds": strconv.Itoa(durationSeconds(in.Duration)), "ofm.experiment.vus": strconv.Itoa(in.VUs), "ofm.experiment.rate": strconv.Itoa(in.TargetRPS), "ofm.experiment.target_rps": strconv.Itoa(in.TargetRPS), "ofm.experiment.profile": in.Profile, "ofm.experiment.fault_profile": in.FaultProfile, "ofm.experiment.fault_injection_target": faultPlan.InjectionTarget, "ofm.experiment.fault_outage_target": faultPlan.OutageTarget, "ofm.experiment.fault_rate": strconv.FormatFloat(in.FaultRate, 'f', -1, 64)}}, "spec": map[string]any{"backoffLimit": 0, "ttlSecondsAfterFinished": 86400, "template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"ofm.test.run_id": run}}, "spec": map[string]any{"restartPolicy": "Never", "containers": []any{map[string]any{"name": "k6", "image": c.image, "imagePullPolicy": "IfNotPresent", "command": []string{"k6", "run", "/work/full-system.js"}, "env": []map[string]string{{"name": "K6_TEST_RUN_ID", "value": run}, {"name": "K6_SCENARIO", "value": "full-system-" + run}, {"name": "OFM_FULL_K6_VUS", "value": fmt.Sprint(in.VUs)}, {"name": "OFM_FULL_K6_ITERATIONS", "value": fmt.Sprint(in.Iterations)}, {"name": "OFM_FULL_K6_MAX_DURATION", "value": in.Duration}, {"name": "OFM_FULL_K6_DURATION", "value": in.Duration}, {"name": "OFM_FULL_K6_RATE", "value": fmt.Sprint(in.Rate)}, {"name": "OFM_FULL_K6_PRE_ALLOCATED_VUS", "value": fmt.Sprint(in.PreAllocatedVUs)}, {"name": "OFM_FULL_K6_MAX_VUS", "value": fmt.Sprint(in.MaxVUs)}, {"name": "FAULT_PROFILE", "value": in.FaultProfile}, {"name": "FAULT_TARGET", "value": faultPlan.InjectionTarget}, {"name": "FAULT_CRASH_TARGET", "value": faultPlan.OutageTarget}, {"name": "FAULT_RATE", "value": fmt.Sprint(in.FaultRate)}, {"name": "FAULT_DELAY", "value": in.FaultDelay}, {"name": "FAULT_MAX_FAILURES", "value": fmt.Sprint(in.FaultMaxFailures)}, {"name": "FAULT_TTL", "value": in.FaultTTL}, {"name": "OFM_K6_ACCEPT_5XX", "value": strconv.FormatBool(in.Accept5xx)}, {"name": "OFM_K6_ALLOW_SLOW", "value": strconv.FormatBool(in.AllowSlow)}, {"name": "K6_CREATE_USERS", "value": createUsers}, {"name": "K6_TEST_PASSWORD", "value": "Password123!"}, {"name": "K6_BASE_URL", "value": "http://api-gateway:8080/api/v2"}, {"name": "K6_PAYMENT_URL", "value": "http://api-gateway:8080/v1"}}}}}}}}
 	// Keep the pod label under metadata.labels. Kubernetes silently drops a
 	// scalar metadata field here, which made completed k6 logs impossible to
 	// find by run ID.
@@ -272,13 +291,10 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 	container := templateSpec["containers"].([]any)[0].(map[string]any)
 	if strings.EqualFold(strings.TrimSpace(in.Workload), "full-system") {
 		env := container["env"].([]map[string]string)
-		// Stop request-generation scenarios at the configured load duration.
-		// The extra window is reserved for passive observation and read-only
-		// projection auditing.
-		env = append(env,
-			map[string]string{"name": "OFM_FULL_K6_GRACEFUL_STOP", "value": "0s"},
-			map[string]string{"name": "OFM_FULL_K6_DRAIN_TIMEOUT", "value": "120s"},
-		)
+		// Arrival-rate executors stop scheduling iterations at the load-window
+		// boundary. Their active iterations get the bounded drain window to
+		// complete the business flow and projection checks.
+		env = append(env, fullSystemDrainEnvironment(defaultFullSystemDrainTimeout)...)
 		container["env"] = env
 	}
 	container["env"] = append(container["env"].([]map[string]string), map[string]string{
@@ -300,8 +316,7 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 		templateSpec["serviceAccountName"] = "load-test-service"
 	}
 	// The experiment service has one canonical E2E workload. It exercises the
-	// complete HTTP journey; faultTarget selects the service to disrupt and
-	// must not change the business flow to a service-specific probe.
+	// complete HTTP journey; request-fault scope and outage target are separate.
 	container["command"] = []string{"k6", "run", "/work/full-system.js"}
 	workload = "full-system"
 	env := container["env"].([]map[string]string)
@@ -316,6 +331,9 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 		map[string]string{"name": "K6_FIXTURE_GIG_ID", "value": os.Getenv("K6_FIXTURE_GIG_ID")},
 		map[string]string{"name": "K6_PACKAGE_ID", "value": os.Getenv("K6_PACKAGE_ID")},
 	)
+	if identitySetupGate {
+		env = append(env, map[string]string{"name": "K6_FAULT_SETUP_GATE_SECONDS", "value": "10"})
+	}
 	if in.Profile == "capacity-ramp" {
 		env = append(env, map[string]string{"name": "OFM_CAPACITY_RAMP", "value": "true"}, map[string]string{"name": "OFM_CAPACITY_RAMP_SECONDS", "value": "10s"})
 	}
@@ -339,12 +357,35 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 	}
 	annotations["ofm.experiment.workload"] = workload
 	annotations["ofm.experiment.target_rps"] = strconv.Itoa(in.TargetRPS)
+	annotations["ofm.experiment.read_rps"] = strconv.Itoa(in.ReadRPS)
+	annotations["ofm.experiment.write_rps"] = strconv.Itoa(in.WriteRPS)
+	if snapshot, err := c.prometheusSnapshot(ctx); err != nil {
+		annotations["ofm.metrics.available"] = "false"
+		annotations["ofm.metrics.error"] = err.Error()
+	} else {
+		annotations["ofm.metrics.available"] = "true"
+		for metricName, value := range snapshot {
+			annotations["ofm.metrics.baseline."+metricName] = strconv.FormatFloat(value, 'f', -1, 64)
+		}
+	}
 	var created jobObject
 	if err := c.request(ctx, http.MethodPost, "/apis/batch/v1/namespaces/"+c.namespace+"/jobs", obj, &created); err != nil {
 		if faultRestore != nil {
 			faultRestore()
 		}
 		return application.Job{}, err
+	}
+	if identitySetupGate {
+		if err := c.waitForIdentitySetup(ctx, name); err != nil {
+			_ = c.request(context.Background(), http.MethodDelete, "/apis/batch/v1/namespaces/"+c.namespace+"/jobs/"+name, map[string]string{"propagationPolicy": "Background"}, nil)
+			return application.Job{}, fmt.Errorf("wait for k6 identity setup before outage: %w", err)
+		}
+		restore, err := c.stopFaultTarget(ctx, faultPlan.OutageTarget)
+		if err != nil {
+			_ = c.request(context.Background(), http.MethodDelete, "/apis/batch/v1/namespaces/"+c.namespace+"/jobs/"+name, map[string]string{"propagationPolicy": "Background"}, nil)
+			return application.Job{}, fmt.Errorf("stop fault target %q after identity setup: %w", faultPlan.OutageTarget, err)
+		}
+		faultRestore = restore
 	}
 	if faultRestore != nil {
 		go func() {
@@ -360,8 +401,11 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 					d = 0
 				}
 			}
+			if identitySetupGate {
+				d += 10 * time.Second
+			}
 			c.log.Info("scheduled fault target restoration",
-				zap.String("target", in.FaultTarget),
+				zap.String("target", faultPlan.OutageTarget),
 				zap.Duration("restore_after", d),
 				zap.String("reason", "final-minute-recovery"),
 			)
@@ -376,9 +420,9 @@ func (c *client) Start(ctx context.Context, in application.StartInput) (applicat
 			timer := time.NewTimer(faultAt)
 			defer timer.Stop()
 			<-timer.C
-			restore, err := c.stopFaultTarget(context.Background(), in.FaultTarget)
+			restore, err := c.stopFaultTarget(context.Background(), faultPlan.OutageTarget)
 			if err != nil {
-				c.log.Error("delayed fault injection failed", zap.String("target", in.FaultTarget), zap.Error(err))
+				c.log.Error("delayed fault injection failed", zap.String("target", faultPlan.OutageTarget), zap.Error(err))
 				return
 			}
 			d := 30 * time.Second
@@ -576,10 +620,8 @@ func (c *client) Get(ctx context.Context, name string) (application.Job, error) 
 				if message == "" {
 					message = resultMessageFromLog(context.Background(), c, name)
 				}
-				state := "PASS"
-				if strings.HasPrefix(message, "FAILED:") {
-					state = "FAILED"
-				}
+				message = resultMessageForJob(persistJob.State, message)
+				state := persistedResultState(persistJob.State, message)
 				annotations := map[string]string{"ofm.results.persisted": "true", "ofm.results.state": state}
 				if message != "" {
 					annotations["ofm.results.message"] = message
@@ -635,6 +677,40 @@ func (c *client) jobFailureMessage(ctx context.Context, name string) string {
 	return "Experiment failed; see the k6 pod logs for the underlying error"
 }
 
+func (c *client) waitForIdentitySetup(ctx context.Context, jobName string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var pods struct {
+			Items []struct {
+				Metadata struct {
+					Name string `json:"name"`
+				} `json:"metadata"`
+			} `json:"items"`
+		}
+		path := "/api/v1/namespaces/" + c.namespace + "/pods?labelSelector=job-name%3D" + url.QueryEscape(jobName)
+		if err := c.request(ctx, http.MethodGet, path, nil, &pods); err == nil && len(pods.Items) > 0 {
+			logPath := "/api/v1/namespaces/" + c.namespace + "/pods/" + url.PathEscape(pods.Items[0].Metadata.Name) + "/log?container=k6"
+			if output, err := c.text(ctx, logPath); err == nil && hasIdentitySetupMarker(output) {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("setup readiness marker not received for job %q: %w", jobName, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func hasIdentitySetupMarker(output string) bool {
+	marker := `"event":"full-system.setup.identities_ready"`
+	escapedMarker := `\"event\":\"full-system.setup.identities_ready\"`
+	return strings.Contains(output, marker) || strings.Contains(output, escapedMarker)
+}
+
 func resultMessageFromLog(ctx context.Context, c *client, name string) string {
 	var pods struct {
 		Items []struct {
@@ -677,10 +753,30 @@ func experimentResultMessage(summary map[string]any) string {
 	if _, exists := summary["full_system_completed_flows"]; exists && number(summary, "full_system_completed_flows") < 1 {
 		parts = append(parts, "no full-system business flow completed")
 	}
+	if aborted := number(summary, "full_system_aborted_flows"); aborted > 0 {
+		parts = append(parts, fmt.Sprintf("%d full-system business flows aborted", aborted))
+	}
 	if len(parts) == 0 {
 		return "Experiment finished without reported k6 or projection failures"
 	}
 	return "FAILED: " + strings.Join(parts, "; ")
+}
+
+func persistedResultState(jobState, message string) string {
+	if strings.EqualFold(jobState, "FAILED") || strings.HasPrefix(message, "FAILED:") {
+		return "FAILED"
+	}
+	if strings.EqualFold(jobState, "COMPLETED") {
+		return "PASS"
+	}
+	return "FAILED"
+}
+
+func resultMessageForJob(jobState, message string) string {
+	if strings.EqualFold(jobState, "FAILED") && !strings.HasPrefix(message, "FAILED:") {
+		return "FAILED: Kubernetes Job failed; k6 summary unavailable"
+	}
+	return message
 }
 
 func durationSeconds(value string) int {
@@ -690,14 +786,6 @@ func durationSeconds(value string) int {
 	}
 	return int(d.Seconds())
 }
-func newRunID() string {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return uuid.New().String()
-	}
-	return id.String()
-}
-
 func (c *client) persist(ctx context.Context, name string, job application.Job, started string, annotations map[string]string) error {
 	if c.clickhouse == "" {
 		return nil
@@ -711,9 +799,23 @@ func (c *client) persist(ctx context.Context, name string, job application.Job, 
 			Metadata struct {
 				Name string `json:"name"`
 			} `json:"metadata"`
+			Status struct {
+				ContainerStatuses []struct {
+					State struct {
+						Terminated struct {
+							FinishedAt string `json:"finishedAt"`
+						} `json:"terminated"`
+					} `json:"state"`
+				} `json:"containerStatuses"`
+			} `json:"status"`
 		} `json:"items"`
 	}
 	if err := c.request(ctx, http.MethodGet, "/api/v1/namespaces/"+c.namespace+"/pods?labelSelector=job-name%3D"+url.QueryEscape(name), nil, &pods); err == nil && len(pods.Items) > 0 {
+		if len(pods.Items[0].Status.ContainerStatuses) > 0 {
+			if podFinishedAt := pods.Items[0].Status.ContainerStatuses[0].State.Terminated.FinishedAt; podFinishedAt != "" {
+				finished = podFinishedAt
+			}
+		}
 		if text, err := c.text(ctx, "/api/v1/namespaces/"+c.namespace+"/pods/"+pods.Items[0].Metadata.Name+"/log"); err == nil {
 			for _, line := range strings.Split(text, "\n") {
 				if strings.HasPrefix(line, "{\"ofm_summary\":") {
@@ -722,26 +824,41 @@ func (c *client) persist(ctx context.Context, name string, job application.Job, 
 						if nested, ok := summary["ofm_summary"].(map[string]any); ok {
 							summary = nested
 						}
+						summary["k6_summary_available"] = true
+						summary["kubernetes_job_state"] = job.State
 						return c.insertResult(ctx, started, finished, job, annotations, summary)
 					}
 				}
 			}
 		}
 	}
-	return c.insertResult(ctx, started, finished, job, annotations, map[string]any{})
+	return c.insertResult(ctx, started, finished, job, annotations, map[string]any{
+		"k6_summary_available": false,
+		"kubernetes_job_state": job.State,
+	})
 }
 func (c *client) insertResult(ctx context.Context, started, finished string, job application.Job, annotations map[string]string, summary map[string]any) error {
+	fallback := c.collectFallbackMetrics(ctx, annotations, started, finished)
+	httpMetrics := c.collectHTTPRequestMetrics(ctx, started, finished)
+	summary["microservice_http_requests"] = httpMetrics.MicroserviceRequests
+	summary["monolith_http_requests"] = httpMetrics.MonolithRequests
+	summary["http_request_metrics_available"] = httpMetrics.Available
+	summary["http_request_metrics_version"] = httpMetrics.Version
+	summary["http_request_metrics_error"] = httpMetrics.Error
+	summary["fault_injected"] = fallback.FaultInjected
+	summary["fallback_accepted"] = fallback.Accepted
+	summary["fallback_requests"] = fallback.Requests
+	summary["fallback_read_requests"] = fallback.ReadRequests
+	summary["fallback_write_requests"] = fallback.WriteRequests
+	summary["fallback_write_accepted"] = fallback.WriteAccepted
+	summary["fallback_p95_duration_ms"] = fallback.P95Millis
+	summary["fallback_metrics_available"] = fallback.Available
+	summary["fallback_metrics_error"] = fallback.Error
 	if c.auditor != nil {
-		var audit projectionaudit.Result
-		var auditErr error
-		if job.State == "FAILED" {
-			// Failed k6 runs still need a factual PostgreSQL snapshot. Do one
-			// read-only audit, but do not wait indefinitely for a projection set
-			// that the failed workload may never have created.
-			audit, auditErr = c.auditor.Audit(ctx, started, finished)
-		} else {
-			audit, auditErr = c.awaitProjectionAudit(started, finished)
-		}
+		// A failed k6 workload may still have committed outbox events before
+		// failing. Give those events the same bounded CDC drain window as a
+		// passing workload so pending projections are not recorded as final gaps.
+		audit, auditErr := c.awaitProjectionAudit(started, finished)
 		if auditErr != nil {
 			summary["projection_audit_pass"] = false
 			summary["projection_audit_error"] = auditErr.Error()
@@ -757,14 +874,14 @@ func (c *client) insertResult(ctx context.Context, started, finished string, job
 			summary["projection_audit_json"] = string(encoded)
 		}
 	}
-	if message := experimentResultMessage(summary); message != "" {
+	if message := resultMessageForJob(job.State, experimentResultMessage(summary)); message != "" {
 		annotations["ofm.results.message"] = message
 	}
-	if number(summary, "fallback_accepted") > 0 {
+	if number(summary, "fallback_write_accepted") > 0 {
 		// Only fallback requests can produce recovery.completed. Faults that
 		// were injected but never reached the fallback path must not keep the
 		// experiment waiting for impossible Kafka evidence.
-		if evidence := c.awaitRecoveryEvidence(context.Background(), job.RunID, number(summary, "fallback_accepted")); evidence > 0 {
+		if evidence := c.awaitRecoveryEvidence(context.Background(), job.RunID, number(summary, "fallback_write_accepted")); evidence > 0 {
 			summary["kafka_recovery_published"] = evidence
 			summary["kafka_recovery_completed"] = evidence
 			summary["projection_completed"] = evidence
@@ -772,7 +889,7 @@ func (c *client) insertResult(ctx context.Context, started, finished string, job
 	}
 	started = clickhouseTime(started)
 	finished = clickhouseTime(finished)
-	query := "INSERT INTO ofm_load_test_runs (started_at,finished_at,run_id,scenario_id,environment,profile,architecture,vus,rate,duration_seconds,status,checks_total,checks_failed,expected_failures,fault_injected,fallback_accepted,kafka_recovery_published,kafka_recovery_completed,projection_completed,load_shed,recovery_pass,verdict,http_requests,http_failed,p95_duration_ms,kafka_lag,projection_pending,projection_failures,dlq_count,recovery_time_ms,projection_audit_pass,projection_audit_json,result_json) FORMAT JSONEachRow"
+	query := "INSERT INTO ofm_load_test_runs (started_at,finished_at,run_id,scenario_id,environment,profile,architecture,vus,rate,duration_seconds,read_rps,write_rps,fault_outage_target,fault_rate,microservice_http_requests,monolith_http_requests,status,checks_total,checks_failed,expected_failures,fault_injected,fallback_accepted,fallback_requests,fallback_read_requests,fallback_write_requests,fallback_p95_duration_ms,fallback_metrics_available,fallback_metrics_error,kafka_recovery_published,kafka_recovery_completed,projection_completed,load_shed,recovery_pass,verdict,http_requests,http_failed,p95_duration_ms,kafka_lag,projection_pending,projection_failures,dlq_count,recovery_time_ms,projection_audit_pass,projection_audit_json,result_json,http_request_metrics_available,http_request_metrics_version,run_parameters_available) FORMAT JSONEachRow"
 	status := strings.ToLower(job.State)
 	verdict := "FAIL"
 	// Kubernetes completion is exposed as PASS after the result annotation is
@@ -797,7 +914,19 @@ func (c *client) insertResult(ctx context.Context, started, finished string, job
 	} else {
 		status = "failed"
 	}
-	row, _ := json.Marshal(map[string]any{"started_at": started, "finished_at": finished, "run_id": job.RunID, "scenario_id": workload + "-" + job.RunID, "environment": "k3d", "profile": annotations["ofm.experiment.profile"], "architecture": "microservice", "vus": annotationInt(annotations, "ofm.experiment.vus"), "rate": annotationInt(annotations, "ofm.experiment.target_rps"), "duration_seconds": number(summary, "test_run_duration_ms") / 1000, "status": status, "checks_total": number(summary, "checks_total"), "checks_failed": number(summary, "checks_failed"), "expected_failures": number(summary, "expected_failures"), "fault_injected": number(summary, "fault_injected"), "fallback_accepted": number(summary, "fallback_accepted"), "kafka_recovery_published": number(summary, "kafka_recovery_published"), "kafka_recovery_completed": number(summary, "kafka_recovery_completed"), "projection_completed": number(summary, "projection_completed"), "load_shed": number(summary, "load_shed"), "recovery_pass": boolToInt(recoveryEvidencePass(summary)), "verdict": verdict, "http_requests": number(summary, "http_requests"), "http_failed": number(summary, "http_failed"), "p95_duration_ms": summary["p95_duration_ms"], "kafka_lag": 0, "projection_pending": projectionPending(summary), "projection_failures": projectionFailures(summary), "dlq_count": 0, "recovery_time_ms": 0, "projection_audit_pass": boolToInt(projectionPass), "projection_audit_json": stringValue(summary, "projection_audit_json"), "result_json": stringValue(summary, "result_json")})
+	resultJSON := stringValue(summary, "result_json")
+	if resultJSON == "" {
+		encoded, _ := json.Marshal(summary)
+		resultJSON = string(encoded)
+	}
+	duration := annotationInt(annotations, "ofm.experiment.duration_seconds")
+	if duration < 1 {
+		duration = number(summary, "test_run_duration_ms") / 1000
+	}
+	row, err := json.Marshal(map[string]any{"started_at": started, "finished_at": finished, "run_id": job.RunID, "scenario_id": workload + "-" + job.RunID, "environment": "k3d", "profile": annotations["ofm.experiment.profile"], "architecture": "microservice", "vus": annotationInt(annotations, "ofm.experiment.vus"), "rate": annotationInt(annotations, "ofm.experiment.target_rps"), "duration_seconds": duration, "read_rps": annotationInt(annotations, "ofm.experiment.read_rps"), "write_rps": annotationInt(annotations, "ofm.experiment.write_rps"), "fault_outage_target": annotations["ofm.experiment.fault_outage_target"], "fault_rate": annotationFloat(annotations, "ofm.experiment.fault_rate"), "run_parameters_available": 1, "microservice_http_requests": httpMetrics.MicroserviceRequests, "monolith_http_requests": httpMetrics.MonolithRequests, "http_request_metrics_available": boolToInt(httpMetrics.Available), "http_request_metrics_version": httpMetrics.Version, "status": status, "checks_total": number(summary, "checks_total"), "checks_failed": number(summary, "checks_failed"), "expected_failures": number(summary, "expected_failures"), "fault_injected": fallback.FaultInjected, "fallback_accepted": fallback.Accepted, "fallback_requests": fallback.Requests, "fallback_read_requests": fallback.ReadRequests, "fallback_write_requests": fallback.WriteRequests, "fallback_p95_duration_ms": fallback.P95Millis, "fallback_metrics_available": boolToInt(fallback.Available), "fallback_metrics_error": fallback.Error, "kafka_recovery_published": number(summary, "kafka_recovery_published"), "kafka_recovery_completed": number(summary, "kafka_recovery_completed"), "projection_completed": number(summary, "projection_completed"), "load_shed": number(summary, "load_shed"), "recovery_pass": boolToInt(recoveryEvidencePass(summary)), "verdict": verdict, "http_requests": number(summary, "http_requests"), "http_failed": number(summary, "http_failed"), "p95_duration_ms": summary["p95_duration_ms"], "kafka_lag": 0, "projection_pending": projectionPending(summary), "projection_failures": projectionFailures(summary), "dlq_count": 0, "recovery_time_ms": 0, "projection_audit_pass": boolToInt(projectionPass), "projection_audit_json": stringValue(summary, "projection_audit_json"), "result_json": resultJSON})
+	if err != nil {
+		return fmt.Errorf("marshal ClickHouse load-test result: %w", err)
+	}
 	// Result persistence must outlive the short HTTP polling request that
 	// triggered Job completion; otherwise an async evidence scan cancels the
 	// ClickHouse insert when the caller times out.
@@ -829,10 +958,10 @@ func (c *client) insertResult(ctx context.Context, started, finished string, job
 	// A Kubernetes-failed k6 job is already terminal. Missing recovery evidence
 	// must not turn that failed run back into an indefinitely RUNNING control
 	// plane job; the persisted audit and k6 summary are the failure evidence.
-	if number(summary, "fallback_accepted") > 0 && !recoveryEvidencePass(summary) && c.log != nil {
+	if number(summary, "fallback_write_accepted") > 0 && !recoveryEvidencePass(summary) && c.log != nil {
 		c.log.Warn("recovery evidence incomplete after bounded wait",
 			zap.String("run_id", job.RunID),
-			zap.Int("fallback_accepted", number(summary, "fallback_accepted")),
+			zap.Int("fallback_write_accepted", number(summary, "fallback_write_accepted")),
 			zap.Int("recovery_completed", number(summary, "kafka_recovery_completed")))
 	}
 	return nil
@@ -873,6 +1002,14 @@ func projectionFailures(summary map[string]any) int64 {
 // stops. It repeats only read-only verification; it never repeats business
 // requests or changes Kafka offsets.
 func (c *client) awaitProjectionAudit(started, finished string) (projectionaudit.Result, error) {
+	interval := c.projectionAuditPollInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	return c.awaitProjectionAuditWithInterval(started, finished, interval)
+}
+
+func (c *client) awaitProjectionAuditWithInterval(started, finished string, interval time.Duration) (projectionaudit.Result, error) {
 	// A non-passing audit with pending rows or mismatches is not a failure yet:
 	// it is the normal asynchronous CDC drain state. Keep sampling until the
 	// audit converges. Infrastructure/query errors are returned immediately
@@ -932,7 +1069,7 @@ func (c *client) awaitProjectionAudit(started, finished string) (projectionaudit
 		if lastErr != nil {
 			return last, fmt.Errorf("projection audit failed: %w", lastErr)
 		}
-		timer := time.NewTimer(2 * time.Second)
+		timer := time.NewTimer(interval)
 		<-timer.C
 	}
 }
@@ -1049,13 +1186,13 @@ func (c *client) countCompletedEvents(ctx context.Context, runID string) int {
 }
 
 func recoveryEvidencePass(summary map[string]any) bool {
-	if number(summary, "fault_injected") == 0 {
+	expected := number(summary, "fallback_write_accepted")
+	if expected == 0 {
 		return true
 	}
-	return number(summary, "fallback_accepted") >= number(summary, "fault_injected") &&
-		number(summary, "kafka_recovery_published") >= number(summary, "fault_injected") &&
-		number(summary, "kafka_recovery_completed") >= number(summary, "fault_injected") &&
-		number(summary, "projection_completed") >= number(summary, "fault_injected")
+	return number(summary, "kafka_recovery_published") >= expected &&
+		number(summary, "kafka_recovery_completed") >= expected &&
+		number(summary, "projection_completed") >= expected
 }
 
 func boolToInt(value bool) int {
@@ -1066,6 +1203,10 @@ func boolToInt(value bool) int {
 }
 func annotationInt(annotations map[string]string, key string) int {
 	v, _ := strconv.Atoi(annotations[key])
+	return v
+}
+func annotationFloat(annotations map[string]string, key string) float64 {
+	v, _ := strconv.ParseFloat(annotations[key], 64)
 	return v
 }
 func clickhouseTime(value string) string {

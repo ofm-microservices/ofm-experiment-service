@@ -46,8 +46,17 @@ var _ = Describe("HTTP boundary", func() {
 		}
 	})
 
+	It("disables the start control and drops repeated submissions while starting", func() {
+		var rendered strings.Builder
+		Expect(web.Home(web.DashboardData{}).Render(context.Background(), &rendered)).To(Succeed())
+
+		Expect(rendered.String()).To(ContainSubstring(`hx-sync="this:drop"`))
+		Expect(rendered.String()).To(ContainSubstring(`hx-disabled-elt="find button[type=submit]"`))
+		Expect(rendered.String()).To(ContainSubstring("Starting experiment… waiting for workload setup."))
+	})
+
 	It("starts a job with an HTML redirect", func() {
-		req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader("profile=smoke&vus=1&iterations=1"))
+		req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader("profile=smoke&vus=1&iterations=1&read_rps=1&write_rps=1&minutes=1"))
 		req.Header.Set("Accept", "text/html")
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		res := httptest.NewRecorder()

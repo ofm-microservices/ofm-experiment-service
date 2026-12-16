@@ -57,14 +57,25 @@ type Job struct {
 
 // Run is the durable experiment record shown by the operator dashboard.
 type Run struct {
-	RunID              string  `json:"run_id"`
-	StartedAt          string  `json:"started_at"`
-	FinishedAt         string  `json:"finished_at"`
-	Status             string  `json:"status"`
-	Verdict            string  `json:"verdict"`
-	ChecksFailed       int64   `json:"checks_failed"`
-	ProjectionFailures int64   `json:"projection_failures"`
-	ProjectionPending  int64   `json:"projection_pending"`
-	CompletedFlows     int64   `json:"completed_flows"`
-	P95DurationMs      float64 `json:"p95_duration_ms"`
+	RunID                       string  `json:"run_id"`
+	StartedAt                   string  `json:"started_at"`
+	FinishedAt                  string  `json:"finished_at"`
+	Status                      string  `json:"status"`
+	Verdict                     string  `json:"verdict"`
+	ChecksFailed                int64   `json:"checks_failed"`
+	ProjectionFailures          int64   `json:"projection_failures"`
+	ProjectionPending           int64   `json:"projection_pending"`
+	CompletedFlows              int64   `json:"completed_flows"`
+	P95DurationMs               float64 `json:"p95_duration_ms"`
+	HTTPRequests                int64   `json:"http_requests"`
+	MicroserviceHTTPRequests    int64   `json:"microservice_http_requests"`
+	MonolithHTTPRequests        int64   `json:"monolith_http_requests"`
+	HTTPRequestMetricsAvailable int64   `json:"http_request_metrics_available"`
+	HTTPRequestMetricsVersion   int64   `json:"http_request_metrics_version"`
+	ReadRPS                     int64   `json:"read_rps"`
+	WriteRPS                    int64   `json:"write_rps"`
+	DurationMinutes             int64   `json:"duration_minutes"`
+	OutageTarget                string  `json:"fault_outage_target"`
+	FaultRate                   float64 `json:"fault_rate"`
+	RunParametersAvailable      int64   `json:"run_parameters_available"`
 }
