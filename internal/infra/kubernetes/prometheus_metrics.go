@@ -37,6 +37,19 @@ type fallbackMetrics struct {
 	Error         string
 }
 
+type httpRequestMetrics struct {
+	MicroserviceRequests uint64
+	MonolithRequests     uint64
+	Version              int
+	Available            bool
+	Error                string
+}
+
+var httpRequestCounterQueries = map[string]string{
+	"microservices": "sum(increase(ofm_gateway_backend_requests_total{service=\"api-gateway\",backend=\"microservice\",result=\"success\"}[%ds]))",
+	"monolith":      "sum(increase(ofm_gateway_backend_requests_total{service=\"api-gateway\",backend=\"monolith\",result=\"success\"}[%ds]))",
+}
+
 var fallbackCounterQueries = map[string]string{
 	"fault":          "sum(ofm_fault_injected_requests_total{service=\"api-gateway\"})",
 	"accepted":       "sum(ofm_migration_fallback_requests_total{service=\"api-gateway\",result=\"accepted\"})",
@@ -111,8 +124,50 @@ func (c *client) collectFallbackMetrics(ctx context.Context, annotations map[str
 	return result
 }
 
+func (c *client) collectHTTPRequestMetrics(ctx context.Context, started, finished string) httpRequestMetrics {
+	result := httpRequestMetrics{}
+	if c.prometheus == "" {
+		result.Error = "Prometheus URL is not configured"
+		return result
+	}
+	startTime, startErr := time.Parse(time.RFC3339Nano, started)
+	finishTime, finishErr := time.Parse(time.RFC3339Nano, finished)
+	if startErr != nil || finishErr != nil || !finishTime.After(startTime) {
+		result.Error = "experiment start/end timestamps are unavailable"
+		return result
+	}
+	windowSeconds := int(math.Ceil(finishTime.Sub(startTime).Seconds()))
+	windowSeconds = max(windowSeconds, 1)
+	finishAt := finishTime.UTC().Format(time.RFC3339Nano)
+	for name, queryTemplate := range httpRequestCounterQueries {
+		value, err := c.prometheusQueryAt(ctx, fmt.Sprintf(queryTemplate, windowSeconds), finishAt)
+		if err != nil {
+			result.Error = fmt.Sprintf("read %s HTTP request counter: %v", name, err)
+			return result
+		}
+		count := uint64(math.Max(0, math.Round(value)))
+		if name == "microservices" {
+			result.MicroserviceRequests = count
+		} else {
+			result.MonolithRequests = count
+		}
+	}
+	result.Available = true
+	result.Version = 2
+	return result
+}
+
 func (c *client) prometheusQuery(ctx context.Context, query string) (float64, error) {
-	endpoint := strings.TrimRight(c.prometheus, "/") + "/api/v1/query?query=" + url.QueryEscape(query)
+	return c.prometheusQueryAt(ctx, query, "")
+}
+
+func (c *client) prometheusQueryAt(ctx context.Context, query, at string) (float64, error) {
+	queryURL := url.Values{}
+	queryURL.Set("query", query)
+	if at != "" {
+		queryURL.Set("time", at)
+	}
+	endpoint := strings.TrimRight(c.prometheus, "/") + "/api/v1/query?" + queryURL.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err

@@ -4,6 +4,12 @@ export function isGigDraftReady(status) {
   return status >= 200 && status < 300;
 }
 
+// A monolith fallback create is only a partial draft until the following
+// mutation commands complete, so it cannot be used as a readiness gate here.
+export function shouldWaitForGigDraftBeforeMutations(fallbackAccepted) {
+  return !fallbackAccepted;
+}
+
 // shouldRetryGigDraftRead identifies responses that can occur while an
 // accepted asynchronous draft-creation command is being persisted/projected.
 export function shouldRetryGigDraftRead(status, body = '') {

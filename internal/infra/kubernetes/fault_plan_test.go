@@ -28,3 +28,27 @@ func TestRequestFaultPlanDoesNotScaleServiceDown(t *testing.T) {
 		t.Fatalf("request-level error profile unexpectedly stops %q", plan.OutageTarget)
 	}
 }
+
+func TestShouldCreateUsersBeforeApplyingServiceOutages(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{{"gig-service", true}, {"user-service", true}, {"user", true}, {"chat-service", true}, {"", true}} {
+		if got := shouldCreateUsers(tc.target); got != tc.want {
+			t.Errorf("shouldCreateUsers(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestIdentityOutageRequiresSetupGate(t *testing.T) {
+	for _, target := range []string{"user-service", "user"} {
+		if !requiresIdentitySetupGate(target) {
+			t.Errorf("requiresIdentitySetupGate(%q) = false, want true", target)
+		}
+	}
+	for _, target := range []string{"gig-service", "chat-service", ""} {
+		if requiresIdentitySetupGate(target) {
+			t.Errorf("requiresIdentitySetupGate(%q) = true, want false", target)
+		}
+	}
+}

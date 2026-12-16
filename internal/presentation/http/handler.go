@@ -27,6 +27,7 @@ const dashboardPageSize = 20
 // New builds the HTTP/HTMX boundary for load-test control.
 func New(svc *application.Service, log *zap.Logger) http.Handler {
 	mux := http.NewServeMux()
+	jobDetailsMapper := NewJobDetailsPayloadMapper()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -80,16 +81,47 @@ func New(svc *application.Service, log *zap.Logger) http.Handler {
 	mux.HandleFunc("/runs", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
+			readRPS, err := nonNegativeInteger(r.FormValue("read_rps"), "Read RPS")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			writeRPS, err := nonNegativeInteger(r.FormValue("write_rps"), "Write RPS")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			minutes, err := positiveInteger(r.FormValue("minutes"), "Minutes")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			faultProfile := valueOr(r.FormValue("fault_profile"), "none")
+			if faultProfile != "none" && faultProfile != "service-down" && faultProfile != "error" && faultProfile != "mixed" {
+				http.Error(w, "Fault profile is invalid", http.StatusBadRequest)
+				return
+			}
+			faultRate := 0
+			if faultProfile == "error" || faultProfile == "mixed" {
+				faultRate, err = boundedInteger(r.FormValue("fault_rate"), "Error rate %", 100)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+			}
+			faultTarget := "*"
+			if faultProfile == "service-down" || faultProfile == "mixed" {
+				faultTarget = r.FormValue("fault_target")
+				if !validFaultTarget(faultTarget) {
+					http.Error(w, "Outage target is invalid", http.StatusBadRequest)
+					return
+				}
+			}
 			duration := ""
-			if r.FormValue("minutes") != "" {
-				duration = fmt.Sprintf("%dm", intValue(r.FormValue("minutes"), 1))
-			}
-			if duration == "" {
-				duration = "5m"
-			}
+			duration = fmt.Sprintf("%dm", minutes)
 			profile := r.FormValue("profile")
 			defaults := profileDefaults(profile)
-			job, err := svc.Start(r.Context(), application.StartInput{LoadMode: valueOr(r.FormValue("load_mode"), "manual"), Profile: profile, Workload: valueOr(r.FormValue("workload"), "full-system"), VUs: intValue(r.FormValue("vus"), defaults.VUs), Iterations: intValue(r.FormValue("iterations"), defaults.Iterations), Duration: duration, Rate: intValue(r.FormValue("rate"), defaults.Rate), TargetRPS: intValue(r.FormValue("target_rps"), 0), ReadRPS: intValue(r.FormValue("read_rps"), 10), WriteRPS: intValue(r.FormValue("write_rps"), 3), TransitionRPS: intValue(r.FormValue("transition_rps"), 0), PreAllocatedVUs: intValue(r.FormValue("pre_allocated_vus"), defaults.PreAllocatedVUs), MaxVUs: intValue(r.FormValue("max_vus"), defaults.MaxVUs), FaultProfile: valueOr(r.FormValue("fault_profile"), "none"), FaultTarget: valueOr(r.FormValue("fault_target"), "*"), FaultRate: floatValue(r.FormValue("fault_rate"), 0), FaultDelay: r.FormValue("fault_delay"), FaultMaxFailures: intValue(r.FormValue("fault_max_failures"), 0), FaultTTL: r.FormValue("fault_ttl"), FaultAt: r.FormValue("fault_at"), FaultDuration: r.FormValue("fault_duration"), Accept5xx: r.FormValue("accept_5xx") == "on", AllowSlow: r.FormValue("allow_slow") == "on"})
+			job, err := svc.Start(r.Context(), application.StartInput{LoadMode: valueOr(r.FormValue("load_mode"), "manual"), Profile: profile, Workload: valueOr(r.FormValue("workload"), "full-system"), VUs: intValue(r.FormValue("vus"), defaults.VUs), Iterations: intValue(r.FormValue("iterations"), defaults.Iterations), Duration: duration, Rate: intValue(r.FormValue("rate"), defaults.Rate), TargetRPS: intValue(r.FormValue("target_rps"), 0), ReadRPS: readRPS, WriteRPS: writeRPS, TransitionRPS: intValue(r.FormValue("transition_rps"), 0), PreAllocatedVUs: intValue(r.FormValue("pre_allocated_vus"), defaults.PreAllocatedVUs), MaxVUs: intValue(r.FormValue("max_vus"), defaults.MaxVUs), FaultProfile: faultProfile, FaultTarget: faultTarget, FaultRate: float64(faultRate), FaultDelay: r.FormValue("fault_delay"), FaultMaxFailures: intValue(r.FormValue("fault_max_failures"), 0), FaultTTL: r.FormValue("fault_ttl"), FaultAt: r.FormValue("fault_at"), FaultDuration: r.FormValue("fault_duration"), Accept5xx: r.FormValue("accept_5xx") == "on", AllowSlow: r.FormValue("allow_slow") == "on"})
 			if err != nil {
 				http.Error(w, err.Error(), 502)
 				return
@@ -137,6 +169,60 @@ func New(svc *application.Service, log *zap.Logger) http.Handler {
 			_ = DashboardTables(data).Render(r.Context(), w)
 			return
 		}
+		isHTMX := strings.EqualFold(r.Header.Get("HX-Request"), "true")
+		wantsHTML := isHTMX || strings.Contains(r.Header.Get("Accept"), "text/html")
+		if wantsHTML {
+			job, jobErr := svc.Get(r.Context(), name)
+			showJob := jobErr == nil && (job.State == "PENDING" || job.State == "RUNNING")
+			if !showJob {
+				if run, runErr := svc.GetRun(r.Context(), name); runErr == nil {
+					payload, _ := json.MarshalIndent(run, "", "  ")
+					details := ExperimentDetailsData{
+						RunID:   run.RunID,
+						State:   run.Verdict,
+						Summary: fmt.Sprintf("Checks failed: %d · Projection failures: %d · Completed flows: %d", run.ChecksFailed, run.ProjectionFailures, run.CompletedFlows),
+						Payload: string(payload),
+					}
+					if isHTMX {
+						_ = ExperimentDetailsContent(details).Render(r.Context(), w)
+					} else {
+						_ = ExperimentDetails(details).Render(r.Context(), w)
+					}
+					return
+				}
+				if jobErr != nil {
+					http.Error(w, jobErr.Error(), 502)
+					return
+				}
+			}
+			payload, mapErr := jobDetailsMapper.Map(job)
+			if mapErr != nil {
+				log.Error("could not map experiment job details", zap.Error(mapErr))
+				http.Error(w, "could not render experiment details", http.StatusInternalServerError)
+				return
+			}
+			details := ExperimentDetailsData{
+				RunID:   job.RunID,
+				State:   job.State,
+				Summary: job.Message,
+				Payload: payload,
+				PollURL: "/runs/" + job.Name,
+			}
+			if job.State == "PENDING" || job.State == "RUNNING" {
+				if job.DurationSeconds > 0 {
+					details.DurationInfo = fmt.Sprintf("Time remaining: %d seconds", job.RemainingSeconds)
+				} else {
+					details.DurationInfo = "Capacity ramp-up in progress — waiting for the 90% CPU limit."
+				}
+				details.StopURL = "/runs/" + job.Name
+			}
+			if isHTMX {
+				_ = ExperimentDetailsContent(details).Render(r.Context(), w)
+			} else {
+				_ = ExperimentDetails(details).Render(r.Context(), w)
+			}
+			return
+		}
 		job, err := svc.Get(r.Context(), name)
 		if err != nil {
 			run, runErr := svc.GetRun(r.Context(), name)
@@ -144,25 +230,7 @@ func New(svc *application.Service, log *zap.Logger) http.Handler {
 				http.Error(w, err.Error(), 502)
 				return
 			}
-			payload, _ := json.MarshalIndent(run, "", "  ")
-			if strings.EqualFold(r.Header.Get("HX-Request"), "true") {
-				_ = RunDetailsContent(run, string(payload)).Render(r.Context(), w)
-				return
-			}
-			if strings.Contains(r.Header.Get("Accept"), "text/html") {
-				_ = RunDetails(run, string(payload)).Render(r.Context(), w)
-				return
-			}
 			json.NewEncoder(w).Encode(run)
-			return
-		}
-		payload, _ := json.MarshalIndent(job, "", "  ")
-		if strings.EqualFold(r.Header.Get("HX-Request"), "true") {
-			_ = DetailsContent(job, string(payload)).Render(r.Context(), w)
-			return
-		}
-		if strings.Contains(r.Header.Get("Accept"), "text/html") {
-			_ = Details(job, string(payload)).Render(r.Context(), w)
 			return
 		}
 		json.NewEncoder(w).Encode(job)
@@ -213,6 +281,49 @@ func floatValue(value string, fallback float64) float64 {
 	}
 	return v
 }
+
+func nonNegativeInteger(value string, name string) (int, error) {
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return 0, fmt.Errorf("%s must contain digits only", name)
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s is outside the supported range", name)
+	}
+	return n, nil
+}
+
+func positiveInteger(value string, name string) (int, error) {
+	n, err := nonNegativeInteger(value, name)
+	if err != nil {
+		return 0, err
+	}
+	if n < 1 {
+		return 0, fmt.Errorf("%s must be at least 1", name)
+	}
+	return n, nil
+}
+
+func boundedInteger(value string, name string, max int) (int, error) {
+	n, err := nonNegativeInteger(value, name)
+	if err != nil {
+		return 0, err
+	}
+	if n > max {
+		return 0, fmt.Errorf("%s must be between 0 and %d", name, max)
+	}
+	return n, nil
+}
+
+func validFaultTarget(target string) bool {
+	switch target {
+	case "auth-service", "chat-service", "file-service", "gig-service", "order-service", "order-saga-service", "payment-service", "registration-saga-service", "review-service", "search-service", "user-service":
+		return true
+	default:
+		return false
+	}
+}
+
 func profileDefaults(profile string) application.StartInput {
 	switch strings.ToLower(profile) {
 	case "mixed", "resilience", "high-load":

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isGigDraftReady, shouldRetryGigDraftRead } from './gig_draft.js';
+import { isGigDraftReady, shouldRetryGigDraftRead, shouldWaitForGigDraftBeforeMutations } from './gig_draft.js';
 
 describe('gig draft fallback readiness', () => {
   it('retries missing draft reads while the accepted create command is being applied', () => {
@@ -14,5 +14,10 @@ describe('gig draft fallback readiness', () => {
     assert.equal(shouldRetryGigDraftRead(200, ''), false);
     assert.equal(isGigDraftReady(200), true);
     assert.equal(isGigDraftReady(404), false);
+  });
+
+  it('does not wait for a complete draft after monolith accepted fallback creation', () => {
+    assert.equal(shouldWaitForGigDraftBeforeMutations(true), false);
+    assert.equal(shouldWaitForGigDraftBeforeMutations(false), true);
   });
 });
